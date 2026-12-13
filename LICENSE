@@ -28,4 +28,7 @@ SOFTWARE.
 - 贴吧签到：LuoSue/TiebaSignIn-1
 - B站粉丝牌：yu-echo/bilibili-medal-optimized
 - 网易云签到：NeteaseCloudMusicApiEnhanced/NCMAutoDaily（AGPL-3.0-only）
+- 网易云云贝任务（预约、红心、关注、浏览会员中心、checkToken 与 xeapi 握手）：18184218090/yunbei（仓库未声明许可证，仅参考接口路径与协议参数，代码为独立实现）
+- 网易云云贝连签抽奖接口：chaunsin/netease-cloud-music（MIT）
+- 网易云云贝任务清单与风控说明：3899/ncmm（MIT）
 
