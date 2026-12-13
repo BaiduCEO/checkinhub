@@ -107,6 +107,8 @@ GitHub Actions 的定时任务由平台统一调度，实际触发经常比设�
 3. 点扩展图标，点某站的「登录」，在打开的官网里完成登录。
 4. 卡片显示「已记录 1 个」后，点「复制」或「复制全部」。
 
+![CheckinHub Cookie Helper](docs/extension-popup.png)
+
 安装步骤、复制格式、排查方法都在 **[tools/README.md](tools/README.md)**。
 
 ### 方式二：手动从开发者工具复制
