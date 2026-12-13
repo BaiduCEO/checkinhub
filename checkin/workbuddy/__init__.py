@@ -30,10 +30,6 @@ def run(logger=print, dry_run: bool = False, query_only: bool = False) -> Result
             logger("  [账号%d] 登录已失效，需重新登录后更新 Token" % index)
             continue
         result.ok += 1
-        result.detail(
-            "账号%d：任务完成 %s/%s，等级 %s"
-            % (index, summary.get("done", 0), summary.get("total", 0), summary.get("level", "?"))
-        )
         groups = summary.get("credit_groups") or []
         for group in groups:
             if group.get("total") == "0":
@@ -48,6 +44,10 @@ def run(logger=print, dry_run: bool = False, query_only: bool = False) -> Result
                 "账号%d：积分合计 %s，连签 %s 天"
                 % (index, credits, summary.get("streak", "?"))
             )
+        result.detail(
+            "账号%d：任务完成 %s/%s，等级 %s"
+            % (index, summary.get("done", 0), summary.get("total", 0), summary.get("level", "?"))
+        )
         sign_credit = summary.get("sign_credit")
         if sign_credit not in (None, "?"):
             result.detail("账号%d：今日签到 +%s 积分" % (index, sign_credit))
