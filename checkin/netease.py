@@ -8,12 +8,19 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
+import hmac
 import json
+import os
 import random
+import secrets
+import struct
 import time
+import urllib.parse
 
-from .common import ConfigError, Result, env, make_session, split_accounts
+from .common import ROOT, STATE_DIR, ConfigError, Result, env, make_session, split_accounts
 
 SCROBBLE_LIMIT = 30
 FREE_LISTEN_TARGET = int(env("NETEASE_FREE_LISTEN_MINUTES", "1440") or 1440)
@@ -35,6 +42,39 @@ INDIE_LISTEN_ENABLED = (env("NETEASE_INDIE_LISTEN", "0") or "0").strip().lower()
 INDIE_LISTEN_TIMES = max(0, min(10, int(env("NETEASE_INDIE_LISTEN_TIMES", "5") or 5)))
 INDIE_LISTEN_INTERVAL = max(0, int(env("NETEASE_INDIE_LISTEN_INTERVAL", "180") or 180))
 INDIE_LISTEN_AMOUNT = 150
+# 晚间补跑结果落盘，第二天中午的推送把它作为单独一项展示（见 push.nightly_note）。
+# 固定放主仓库的 state/ 目录，不随 CHECKIN_STATE_DIR 进私有状态仓库（内容不含凭据）。
+NIGHTLY_STATE = os.path.join(ROOT, "state", "indie_night.json")
+
+# 云贝任务中心的新版协议接口：普通 form POST 到 interface3 的 /api 路径，
+# 依赖 Android 设备 Cookie 和 X-MUSIC-LOC-SITE，不走 api-enhanced 加密。
+TASK_HOST = "https://interface3.music.163.com"
+TASK_UA = "NeteaseMusic/9.6.22.261106194426(9006022);Dalvik/2.1.0 (Linux; U; Android 13; M2104K10AC Build/TP1A.220624.014)"
+TASK_SITE = "300_rn-cloudshell-center@index"
+TASK_RECEIPT_LIMIT = 100
+YUNBEI_TASK_EXTRA = (env("NETEASE_YUNBEI_EXTRA", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+# 红心/关注会临时改账号数据；每次都先快照再回滚，候选歌/歌手只用未收藏的。
+LIKE_SONG_FALLBACK = (5264842, 347230, 536623304)
+FOLLOW_ARTIST_FALLBACK = (190241, 96242, 166981, 2929453)
+# 分享/小众/听歌类任务由现有 yunbei_tasks() 或小众听歌流程领取，统一领奖时跳过，避免重复提交。
+CLAIM_SKIP_KEYWORDS = ("分享", "小众", "听歌")
+
+# 易盾 / Aegis（新版 xeapi）协议常量。checkToken 由 ac.dun.163.com 下发 tid 后本地编码，
+# 不需要浏览器或人工验证码；xeapi 握手用 X25519 + AES-GCM 双层加密。
+AEGIS_STATIC_KEY = bytes.fromhex("ab1d5a430f6bb04a3f01e81ddd72bd916d5ce591248ac128714806d7f8fb1b84")
+AEGIS_SIGN_KEY = b"mUHCwVNWJbunMqAHf5MImuirT6plvs6VSFW62MGHstFQxhBGdEoIhLItH3djc4+FB/OKty3+lL2rGeoFBpVe5g=="
+AEGIS_MASK_KEY = bytes.fromhex("1f7df43c2030")
+DUN_APP_KEY = b"7pNRBg3m2HgFFIuxSjcxnlGvyRGAnrBY"
+DUN_PUBLIC_KEY = bytes.fromhex(
+    "30818902818100b4bd599215c5b62e4efd19ecf5380f7b3c16fe805e2fcc6ca88d3827805f7ea910"
+    "c608985a78019234231dd649d89a6ebf0d6f0980b4cf4554bb759b2f1ce7dbe30750adeca5626bd024"
+    "91e12070803a7cac74f5a58053ab202533a5e16fdf82fd2e26699992a25dee91b8df9e4aed7120adb3"
+    "aefc2d25f956fc001f753ffeb30203010001"
+)
+DUN_NONCE_ALPHABET = (
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    b"`~!@#$%^&*()-_=+|[]{};:'\",.<>/?"
+)
 EAPI_HOST = "https://interface3.music.163.com"
 EAPI_KEY = b"e82ckenh8dichen8"
 MOBILE_UA = "NeteaseMusic/9.1.65.2407291735(9016500);Dalvik/2.1.0"
@@ -129,6 +169,7 @@ class NeteaseAccount:
         self.failed = 0
         self.uid = 0
         self.notes: list[str] = []
+        self.nightly_record: dict | None = None
 
     def call(self, method: str, path: str, *, query_cookie: bool = False, label: str = "", soft: bool = False, quiet: bool = False, **kwargs) -> dict:
         url = self.base + path
@@ -588,6 +629,451 @@ class NeteaseAccount:
         # 固定到账号，保证多次上报使用同一设备身份
         return hashlib.md5(self.cookie.encode("utf-8")).hexdigest().upper()[:32]
 
+    # ── 云贝任务中心（新版协议接口） ──────────────────────────────────────
+    def _task_cookie(self) -> str:
+        music_u = _cookie_value(self.cookie, "MUSIC_U")
+        csrf = _cookie_value(self.cookie, "__csrf")
+        device = self._device_id()
+        return (
+            "MUSIC_U=%s; __csrf=%s; os=android; appver=9.6.22; osver=13; "
+            "deviceId=%s; sDeviceId=%s; channel=netease; mobilename=M2104K10AC; "
+            "resolution=1080x1920; buildver=261106194426"
+            % (music_u, csrf, device, device)
+        )
+
+    def _task_request(self, method: str, path: str, form: dict | None = None,
+                      params: dict | None = None, soft: bool = True,
+                      quiet: bool = False, label: str = "") -> dict:
+        """直接调用任务中心的 /api 协议接口（Android 设备 Cookie + 站点头）。"""
+        url = TASK_HOST + "/api" + path
+        try:
+            response = self.session.request(
+                method,
+                url,
+                data=form,
+                params=params,
+                headers={
+                    "Cookie": self._task_cookie(),
+                    "User-Agent": TASK_UA,
+                    "Referer": "https://music.163.com/",
+                    "X-MUSIC-LOC-SITE": TASK_SITE,
+                },
+                timeout=30,
+            )
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - 协议接口失败按软失败处理
+            if not soft:
+                self.failed += 1
+            if not quiet:
+                print("  [账号%d] %s 请求失败：%s（%s）" % (
+                    self.index, label or path, type(exc).__name__, path), flush=True)
+            return {}
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if code not in (200, 0):
+            if not soft:
+                self.failed += 1
+            if not quiet:
+                message = payload.get("message") or payload.get("msg") or ""
+                print("  [账号%d] %s -> code=%s %s" % (
+                    self.index, label or path, code, str(message)[:60]), flush=True)
+            return payload
+        if not quiet:
+            print("  [账号%d] %s -> 成功" % (self.index, label or path), flush=True)
+        return payload
+
+    def _task_data(self, path: str, params: dict | None = None, quiet: bool = True) -> dict:
+        payload = self._task_request("GET", path, params=params, quiet=quiet)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    def _task_rows(self) -> list[dict]:
+        """拉取任务中心全部任务（响应是嵌套结构，按 taskId/taskName 递归收集）。"""
+        payload = self._task_request("GET", "/new/yunbei/task/list/all", quiet=True)
+        rows: list[dict] = []
+        stack = [payload]
+        seen: set[tuple] = set()
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, dict):
+                if obj.get("taskId") and obj.get("taskName"):
+                    key = (obj.get("taskId"), obj.get("userTaskId"))
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(obj)
+                stack.extend(obj.values())
+            elif isinstance(obj, list):
+                stack.extend(obj)
+        return rows
+
+    def _task_by_name(self, keyword: str) -> dict | None:
+        return next(
+            (row for row in self._task_rows() if keyword in str(row.get("taskName") or "")),
+            None,
+        )
+
+    def _receipt_snapshot(self) -> dict[str, int]:
+        """云贝流水快照：id -> 变动值，用于核对任务是否真的到账。"""
+        payload = self._task_request(
+            "GET",
+            "/new/yunbei/point/receipt",
+            params={"limit": TASK_RECEIPT_LIMIT, "offset": 0, "total": "false", "userId": -1},
+            quiet=True,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        rows = data.get("list") if isinstance(data, dict) else data
+        result: dict[str, int] = {}
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("id"):
+                try:
+                    result[str(row["id"])] = int(row.get("pointCost") or 0)
+                except (TypeError, ValueError):
+                    continue
+        return result
+
+    def _reward(self, name: str, action) -> int:
+        """执行动作并用流水前后差值确认到账金额；返回云贝数，未到账返回 0。"""
+        before = self._receipt_snapshot()
+        error = ""
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - 网络异常交给上层汇总
+            error = type(exc).__name__
+        amount = 0
+        for delay in (1, 2, 3):
+            time.sleep(delay)
+            after = self._receipt_snapshot()
+            fresh = {rid: value for rid, value in after.items() if rid not in before}
+            amount = sum(fresh.values())
+            if amount:
+                break
+        if amount:
+            print("  [账号%d] %s：到账 +%d 云贝" % (self.index, name, amount), flush=True)
+        elif error:
+            print("  [账号%d] %s：请求失败（%s）" % (self.index, name, error), flush=True)
+        else:
+            print("  [账号%d] %s：暂未核对到新增流水" % (self.index, name), flush=True)
+        return amount
+
+    def _claim(self, task_id: int | str | None = None, summarize: bool = True) -> int:
+        """领取已完成任务的奖励（status=100 且 completed=true 才提交）。"""
+        total = 0
+        count = 0
+        for row in self._task_rows():
+            if task_id is not None and str(row.get("taskId")) != str(task_id):
+                continue
+            if task_id is None and any(
+                keyword in str(row.get("taskName") or "") for keyword in CLAIM_SKIP_KEYWORDS
+            ):
+                continue
+            if row.get("completed") is not True or row.get("status") != 100:
+                continue
+            user_task_id = row.get("userTaskId")
+            period = row.get("period")
+            if not user_task_id or period is None:
+                continue
+            form = {
+                "period": period,
+                "userTaskId": user_task_id,
+                "depositCode": row.get("depositCode") or "",
+            }
+            form_label = str(row.get("taskName") or "任务")
+            amount = self._reward(
+                form_label + "领奖",
+                lambda form=form: self._task_request("POST", "/usertool/task/point/receive", form),
+            )
+            total += amount
+            if amount:
+                count += 1
+        if summarize and count:
+            self.notes.append("云贝任务领奖：领取 %d 项 +%d 云贝" % (count, total))
+        return total
+
+    def _wait_task(self, task_id: int | str, attempts: int = 4) -> bool:
+        for delay in (1, 2, 3, 4)[:attempts]:
+            time.sleep(delay)
+            row = next(
+                (r for r in self._task_rows() if str(r.get("taskId")) == str(task_id)),
+                None,
+            )
+            if row and row.get("completed") is True:
+                return True
+        return False
+
+    def reserve(self) -> None:
+        """预约领云贝：今天预约、明天领奖；状态由 info 返回的 type 决定。"""
+        data = self._task_data("/new/yunbei/activity/reserve/info")
+        state = data.get("type")
+        if state == "PREV_BOOKED_UNCLAIMED":
+            req_id = data.get("reqId") or ""
+            if not req_id:
+                self.notes.append("预约领云贝：可领奖但缺少 reqId，待核验")
+                return
+            amount = self._reward(
+                "预约奖励",
+                lambda: self._task_request(
+                    "POST", "/new/yunbei/activity/reserve/reward/receive", {"reqId": req_id}
+                ),
+            )
+            data = self._task_data("/new/yunbei/activity/reserve/info")
+            state = data.get("type")
+            if amount:
+                self.notes.append("预约奖励：+%d 云贝" % amount)
+        if state in ("PREV_CLAIMED_BOOKED", "NO_PREV_BOOKED"):
+            tomorrow = data.get("currentAmount")
+            tail = "（明日 +%s）" % tomorrow if isinstance(tomorrow, int) else ""
+            print("  [账号%d] 预约领云贝：今日已预约%s" % (self.index, tail), flush=True)
+            self.notes.append("预约领云贝：今日已预约%s" % tail)
+            return
+        if state not in ("PREV_CLAIMED_NO_BOOKED", "NO_PREV_NO_BOOK"):
+            self.notes.append("预约领云贝：状态 %s 不可预约" % state)
+            return
+        req_id = data.get("reqId") or ""
+        if not req_id:
+            self.notes.append("预约领云贝：缺少 reqId，待核验")
+            return
+        self._task_request(
+            "POST", "/new/yunbei/activity/reserve/booked", {"reqId": req_id}, label="预约登记"
+        )
+        after = self._task_data("/new/yunbei/activity/reserve/info")
+        if after.get("type") in ("PREV_CLAIMED_BOOKED", "NO_PREV_BOOKED"):
+            tomorrow = after.get("currentAmount")
+            tail = "（明日 +%s）" % tomorrow if isinstance(tomorrow, int) else ""
+            print("  [账号%d] 预约领云贝：已预约%s" % (self.index, tail), flush=True)
+            self.notes.append("预约领云贝：已预约%s" % tail)
+        else:
+            self.notes.append("预约领云贝：提交后状态未确认（%s）" % after.get("type"))
+
+    def sign_lottery(self) -> None:
+        """云贝连签到档奖励（3/7/14 天档），只领可领取的那一档。"""
+        data = self._task_data("/pointmall/user/sign/config")
+        for row in data.get("lotteryConfig") or []:
+            if not isinstance(row, dict):
+                continue
+            lottery_id = row.get("baseLotteryId")
+            if not lottery_id or row.get("baseLotteryStatus") not in (0,):
+                continue
+            amount = self._reward(
+                "连签抽奖",
+                lambda lid=lottery_id: self._task_request(
+                    "POST", "/pointmall/user/sign/lottery/get", {"userLotteryId": str(lid)}
+                ),
+            )
+            if amount:
+                self.notes.append("连签抽奖：+%d 云贝（第 %s 天档）" % (amount, row.get("signDay")))
+            break
+
+    def _liked_ids(self) -> set[int]:
+        payload = self._task_request("GET", "/song/like/get", quiet=True)
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(ids, list):
+            raise RuntimeError("无法确认原始红心列表")
+        return {int(song_id) for song_id in ids if song_id}
+
+    def like_song(self) -> None:
+        """红心歌曲任务：快照原红心列表 → 红心一首候选 → 领奖 → 取消红心。"""
+        row = self._task_by_name("红心")
+        if not row:
+            return
+        if row.get("completed") is True:
+            if self._claim(row.get("taskId"), summarize=False):
+                self.notes.append("红心歌曲：已领奖")
+            return
+        if row.get("status") not in (0, 10):
+            return
+        original = self._liked_ids()
+        candidates: list[int] = []
+        recommend = self._task_request(
+            "GET",
+            "/ad/power/yunbei/distribution/recommend/song",
+            params={"offset": 0, "limit": 3},
+            quiet=True,
+        )
+        rows = recommend.get("data") if isinstance(recommend, dict) else None
+        if isinstance(rows, list):
+            candidates.extend(
+                int(item["songId"]) for item in rows
+                if isinstance(item, dict) and item.get("songId")
+            )
+        candidates.extend(LIKE_SONG_FALLBACK)
+        song_id = next((sid for sid in dict.fromkeys(candidates) if sid not in original), None)
+        if not song_id:
+            self.notes.append("红心歌曲：没有可用的未收藏歌曲")
+            return
+        detail = self._task_request("GET", "/song/detail", params={"ids": json.dumps([song_id])}, quiet=True)
+        if not detail.get("songs"):
+            self.notes.append("红心歌曲：候选歌曲不可用")
+            return
+        like = self._task_request(
+            "POST", "/song/like", {"trackId": song_id, "like": "true", "time": "3"}, quiet=True
+        )
+        if like.get("code") == 401:
+            self.notes.append("红心歌曲：歌曲返回 401，已跳过")
+            return
+        try:
+            if not self._wait_task(row.get("taskId")):
+                self.notes.append("红心歌曲：任务进度未确认")
+                return
+            amount = self._claim(row.get("taskId"), summarize=False)
+            self.notes.append("红心歌曲：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
+        finally:
+            self._task_request(
+                "POST", "/song/like", {"trackId": song_id, "like": "false", "time": "3"}, quiet=True
+            )
+
+    def _artist_ids(self) -> set[int]:
+        result: set[int] = set()
+        for offset in range(0, 5000, 500):
+            payload = self._task_request(
+                "GET", "/artist/sublist", params={"offset": offset, "limit": 500}, quiet=True
+            )
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                raise RuntimeError("无法确认原始关注列表")
+            result.update(int(item["id"]) for item in rows if isinstance(item, dict) and item.get("id"))
+            if payload.get("hasMore") is False or len(rows) < 500:
+                return result
+        raise RuntimeError("关注列表过大")
+
+    def follow_artist(self) -> None:
+        """关注歌手任务：快照原关注列表 → 关注一位未关注歌手 → 领奖 → 取消关注。"""
+        row = self._task_by_name("关注")
+        if not row:
+            return
+        if row.get("completed") is True:
+            if self._claim(row.get("taskId"), summarize=False):
+                self.notes.append("关注歌手：已领奖")
+            return
+        if row.get("status") not in (0, 10):
+            return
+        original = self._artist_ids()
+        artist_id = next((aid for aid in FOLLOW_ARTIST_FALLBACK if aid not in original), None)
+        if not artist_id:
+            self.notes.append("关注歌手：候选歌手已全部关注")
+            return
+        self._task_request("POST", "/artist/sub", {"artistId": artist_id, "op": "1"}, quiet=True)
+        try:
+            if not self._wait_task(row.get("taskId")):
+                self.notes.append("关注歌手：任务进度未确认")
+                return
+            amount = self._claim(row.get("taskId"), summarize=False)
+            self.notes.append("关注歌手：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
+        finally:
+            self._task_request(
+                "POST", "/artist/unsub", {"artistIds": json.dumps([artist_id])}, quiet=True
+            )
+
+    def _fresh_token(self) -> str:
+        """向易盾申请 tid，再本地编码成 X-antiCheatToken。"""
+        material = json.dumps(
+            {"source": "round8", "purpose": "lottery-draw-v2", "uid": self.uid},
+            separators=(",", ":"),
+        ).encode()
+        fields = _token_fields(material)
+        response = self.session.post(
+            "https://ac.dun.163.com/v2/m/b",
+            data={"d": json.dumps(fields, separators=(",", ":"))},
+            headers={"User-Agent": TASK_UA},
+            timeout=(10, 20),
+            allow_redirects=False,
+        )
+        payload = response.json()
+        result = payload.get("result") if isinstance(payload, dict) else None
+        tid = result.get("tid") if isinstance(result, dict) else None
+        if not isinstance(tid, str) or len(tid) != 32:
+            raise RuntimeError("checkToken 响应缺少 tid")
+        return _check_token(tid)
+
+    def member_center(self) -> None:
+        """浏览会员中心：停留 20 秒 → checkToken → xeapi 标记完成 → 领奖。"""
+        row = self._task_by_name("浏览会员中心")
+        if not row:
+            return
+        if row.get("completed") is True:
+            if self._claim(row.get("taskId"), summarize=False):
+                self.notes.append("浏览会员中心：已领奖")
+            return
+        if row.get("actionType") != 666:
+            self.notes.append("浏览会员中心：任务契约变化，已跳过")
+            return
+        page = str(row.get("link") or "")
+        if not page.startswith("https://music.163.com/g/vip-portal"):
+            self.notes.append("浏览会员中心：入口不是已验证路径，已跳过")
+            return
+        try:
+            response = self.session.get(
+                page,
+                headers={
+                    "User-Agent": TASK_UA,
+                    "Cookie": self._task_cookie(),
+                    "Referer": "https://music.163.com/",
+                },
+                timeout=20,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+        except Exception:  # noqa: BLE001 - 页面打不开就不上报
+            self.notes.append("浏览会员中心：页面访问失败，未上报")
+            return
+        print("  [账号%d] 浏览会员中心：停留 20s..." % self.index, flush=True)
+        time.sleep(20)
+        try:
+            token = self._fresh_token()
+            session = _AegisSession(self)
+            session.headers.update({
+                "X-antiCheatToken": token,
+                "cm_no_encrypt_native_tag_20220105": "false",
+            })
+            session.call("/yunbei/click/task", {
+                "taskId": row.get("taskId"),
+                "type": "feizhu",
+                "subAction": row.get("subAction") or "",
+                "checkToken": token,
+            })
+            if not self._wait_task(row.get("taskId")):
+                self.notes.append("浏览会员中心：任务进度未确认")
+                return
+            amount = self._claim(row.get("taskId"), summarize=False)
+            self.notes.append("浏览会员中心：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
+        except Exception as exc:  # noqa: BLE001 - 握手/风控失败只记录，不中断其他任务
+            self.notes.append("浏览会员中心：协议执行失败（%s）" % type(exc).__name__)
+
+    def receipt_summary(self) -> None:
+        """汇总当天云贝流水（分页核对），作为一条收益备注。"""
+        today = time.strftime("%Y-%m-%d")
+        total = 0
+        offset = 0
+        pages = 0
+        while pages < 100:
+            payload = self._task_request(
+                "GET",
+                "/new/yunbei/point/receipt",
+                params={"limit": TASK_RECEIPT_LIMIT, "offset": offset, "total": "false", "userId": -1},
+                quiet=True,
+            )
+            data = payload.get("data") if isinstance(payload, dict) else None
+            rows = data.get("list") if isinstance(data, dict) else data
+            if not isinstance(rows, list) or not rows:
+                break
+            pages += 1
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("date") or "") != today:
+                    continue
+                try:
+                    total += int(row.get("pointCost") or 0)
+                except (TypeError, ValueError):
+                    continue
+            has_more = payload.get("hasmore")
+            if has_more is None and isinstance(data, dict):
+                has_more = data.get("hasmore")
+            if not has_more or len(rows) < TASK_RECEIPT_LIMIT:
+                break
+            offset += TASK_RECEIPT_LIMIT
+        if pages:
+            print("  [账号%d] 云贝流水：今日 +%d 云贝（%d 页）" % (self.index, total, pages), flush=True)
+            self.notes.append("云贝流水：今日 +%d 云贝（已核对 %d 页）" % (total, pages))
+
     def _album_id(self, song_id) -> int | None:
         payload = self.call(
             "GET",
@@ -655,7 +1141,7 @@ class NeteaseAccount:
             return False
         return True
 
-    def indie_listen(self) -> None:
+    def indie_listen(self, nightly: bool = False) -> None:
         """探索小众歌曲听歌任务（默认关闭）。
 
         每首：模拟播放 31 秒 → 申请云贝分配 → 冷却 → eapi 上报。实测 35 秒
@@ -677,6 +1163,12 @@ class NeteaseAccount:
         if not isinstance(songs, list) or not songs:
             print("  [账号%d] 小众听歌：获取推荐失败，跳过" % self.index, flush=True)
             self.notes.append("小众听歌：获取推荐失败")
+            if nightly:
+                self.nightly_record = {
+                    "index": self.index, "recommended": 0, "done": 0,
+                    "target": 0, "amount": 0, "hit_limit": False,
+                    "error": "获取推荐失败",
+                }
             return
         # 服务端每次下发的推荐歌单长度不固定（常见 4-10 首），当天做满即止；
         # 第一次拉到几首就做几首，所以实际完成数会少于每日上限 10 首。
@@ -730,6 +1222,15 @@ class NeteaseAccount:
             self.notes.append("小众听歌：今日已达上限（推荐 %d 首）" % recommended)
         else:
             self.notes.append("小众听歌：推荐 %d 首，本次未完成" % recommended)
+        if nightly:
+            self.nightly_record = {
+                "index": self.index,
+                "recommended": recommended,
+                "done": done,
+                "target": target,
+                "amount": done * INDIE_LISTEN_AMOUNT,
+                "hit_limit": hit_limit,
+            }
 
     def run(self) -> bool:
         """执行全部任务；返回 False 表示 Cookie 已失效。"""
@@ -741,6 +1242,14 @@ class NeteaseAccount:
         self.yunbei_sign()
         self.scrobble()
         self.yunbei_tasks()
+        if YUNBEI_TASK_EXTRA:
+            self.reserve()
+            self.sign_lottery()
+            self.like_song()
+            self.follow_artist()
+            self.member_center()
+            self._claim()
+            self.receipt_summary()
         self.free_listen()
         self.indie_listen()
         return True
@@ -750,7 +1259,7 @@ class NeteaseAccount:
         payload = self.account_info()
         if not isinstance(payload, dict) or not (payload.get("account") or payload.get("profile")):
             return False
-        self.indie_listen()
+        self.indie_listen(nightly=True)
         return True
 
 
@@ -771,6 +1280,249 @@ def summarize(payload) -> str:
     return "code=%s %s" % (code, str(message)[:40])
 
 
+def _check_token(tid: str, timestamp: int | None = None, nonce: int | None = None) -> str:
+    """易盾 X-antiCheatToken：用 ac.dun.163.com 下发的 tid 生成请求头值。"""
+    timestamp = int(time.time() * 1000) if timestamp is None else timestamp
+    nonce = (secrets.randbits(64) | 9223372036854775808) if nonce is None else nonce
+    ts = struct.pack(">Q", timestamp)
+    rnd = struct.pack(">Q", nonce)
+    mixed = bytearray()
+    for a, b in zip(ts, rnd):
+        for shift in (4, 0):
+            mixed.append(
+                sum(
+                    ((b >> shift + j & 1) << 2 * j) | ((a >> shift + j & 1) << 2 * j + 1)
+                    for j in range(4)
+                )
+            )
+    digest = hashlib.md5(bytes(mixed) + DUN_APP_KEY).digest()[:8]
+    value = base64.b64encode(digest + mixed).decode("ascii")
+    plain = json.dumps({"r": 5, "d": tid, "b": value}, separators=(",", ":")).replace("/", "\\/").encode()
+    return bytes((-(byte ^ AEGIS_MASK_KEY[i % 6]) & 255 for i, byte in enumerate(plain))).hex()
+
+
+def _token_fields(material: bytes, key: bytes | None = None) -> dict:
+    """易盾上报体：AES-ECB 加密 material，RSA 加密随机 key。"""
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+    key = key or bytes(secrets.choice(DUN_NONCE_ALPHABET) for _ in range(16))
+    public_key = load_der_public_key(DUN_PUBLIC_KEY)
+    encrypted = public_key.encrypt(key, padding.PKCS1v15())
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    content = encryptor.update(_pkcs7(material)) + encryptor.finalize()
+    return {
+        "rk": base64.b64encode(encrypted).decode(),
+        "rdata": base64.b64encode(content).decode(),
+    }
+
+
+def _legacy_form(path: str, fields: dict) -> dict:
+    """标准 eapi 表单，用于 Aegis 引导请求。"""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.md5(("nobody" + path + "use" + text + "md5forencrypt").encode()).hexdigest()
+    plain = (path + "-36cd479b6b5-" + text + "-36cd479b6b5-" + digest).encode()
+    encryptor = Cipher(algorithms.AES(EAPI_KEY), modes.ECB()).encryptor()
+    return {"params": (encryptor.update(_pkcs7(plain)) + encryptor.finalize()).hex().upper()}
+
+
+def _decode_protocol_response(raw: bytes) -> dict:
+    """xeapi 响应可能是明文、AES-ECB 或 gzip 压缩。"""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    candidates = [raw]
+    try:
+        decryptor = Cipher(algorithms.AES(EAPI_KEY), modes.ECB()).decryptor()
+        plain = decryptor.update(raw) + decryptor.finalize()
+        pad = plain[-1] if plain else 0
+        if 0 < pad <= 16 and plain.endswith(bytes([pad]) * pad):
+            candidates.append(plain[:-pad])
+    except Exception:  # noqa: BLE001 - 非加密响应
+        pass
+    for candidate in candidates:
+        payloads = [candidate]
+        if candidate.startswith(b"\x1f\x8b"):
+            try:
+                payloads.append(gzip.decompress(candidate))
+            except Exception:  # noqa: BLE001
+                continue
+        for payload in payloads:
+            try:
+                body = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(body, dict):
+                return body
+    raise RuntimeError("协议响应无法解析")
+
+
+class _AegisSession:
+    """新版 xeapi 通道：X25519 握手 + AES-GCM/AES-ECB 双层信封。"""
+
+    def __init__(self, account: "NeteaseAccount"):
+        self.account = account
+        cookies = {
+            part.strip().split("=", 1)[0]: part.strip().split("=", 1)[1]
+            for part in account._task_cookie().split(";")
+            if "=" in part
+        }
+        device = cookies.get("deviceId", "")
+        self.headers = {
+            "x-music-u": cookies.get("MUSIC_U", ""),
+            "x-deviceid": device,
+            "x-sdeviceid": cookies.get("sDeviceId") or device,
+            "x-os": "android",
+            "x-osver": cookies.get("osver", "13"),
+            "x-appver": cookies.get("appver", "9.6.22"),
+            "x-buildver": cookies.get("buildver", "261106194426"),
+            "User-Agent": TASK_UA,
+            "x-aeapi": "true",
+            "Accept-Encoding": "identity",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        self.sid = ""
+        self.outer = b""
+        self.peer = b""
+        self.version = ""
+        self.sk = ""
+        self.ready = False
+
+    def _transport(self, wire_path: str, form: dict, encrypted: bool = False) -> dict:
+        headers = dict(self.headers)
+        if encrypted:
+            headers["X-Client-Enc-State"] = "ENCRYPTED"
+        response = self.account.session.post(
+            TASK_HOST + wire_path,
+            params={"e_r": "true"},
+            data=form,
+            headers=headers,
+            timeout=25,
+            allow_redirects=False,
+        )
+        sid = response.headers.get("x-encr-ssid", "")
+        key = response.headers.get("x-encr-sskey", "")
+        if bool(sid) != bool(key):
+            # 半会话只有在内容变化时才是错误；与当前会话一致时忽略。
+            changed = (sid and sid != self.sid) or (key and key.encode() != self.outer)
+            if changed:
+                raise RuntimeError("Aegis 收到变化的半会话")
+        elif sid and key:
+            self.sid, self.outer = sid, key.encode()
+        if response.status_code != 200:
+            raise RuntimeError("xeapi HTTP %s" % response.status_code)
+        body = _decode_protocol_response(response.content)
+        if body.get("code") not in (200, 0):
+            raise RuntimeError("xeapi code=%s" % body.get("code"))
+        return body
+
+    def _bootstrap(self) -> None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        nonce = "".join(str(secrets.randbelow(10)) for _ in range(16))
+        stamp = str(int(time.time() * 1000))
+        signature = base64.b64encode(
+            hmac.new(AEGIS_SIGN_KEY, (stamp + nonce).encode(), hashlib.sha256).digest()
+        ).decode()
+        form = {
+            "currentKeyVersion": "",
+            "timestamp": stamp,
+            "nonce": nonce,
+            "signature": signature,
+            "requestType": "active",
+            "t1": "",
+            "t2": "",
+            "os": self.headers["x-os"],
+            "appVersion": self.headers["x-appver"],
+            "deviceId": self.headers["x-deviceid"],
+            "uid": str(self.account.uid),
+            "header": "{}",
+            "e_r": True,
+        }
+        data = self._transport("/eapi/bsr/sk/get", _legacy_form("/api/bsr/sk/get", form)).get("data") or {}
+        expected = base64.b64encode(
+            hmac.new(
+                AEGIS_SIGN_KEY,
+                (str(data.get("timestamp", "")) + nonce).encode(),
+                hashlib.sha256,
+            ).digest()
+        ).decode()
+        if not hmac.compare_digest(expected, str(data.get("signature") or "")):
+            raise RuntimeError("Aegis 公钥文档签名不符")
+        decryptor = Cipher(algorithms.AES(AEGIS_STATIC_KEY), modes.ECB()).decryptor()
+        plain = decryptor.update(base64.b64decode(data["encryptedData"])) + decryptor.finalize()
+        pad = plain[-1] if plain else 0
+        if not 0 < pad <= 16:
+            raise RuntimeError("Aegis 公钥文档填充异常")
+        doc = json.loads(plain[:-pad].decode("utf-8"))
+        self.peer = base64.b64decode(doc["publicKey"])
+        self.version = doc["version"]
+        self.sk = doc["sk"]
+        if len(self.peer) != 32 or not self.version or not self.sk:
+            raise RuntimeError("Aegis 公钥文档无效")
+        self.outer = secrets.token_bytes(16)
+        self.sid = ""
+        self._transport("/xeapi/ad/listening/coin/center/coin/info", self._envelope({}), encrypted=True)
+        self.ready = True
+
+    def _envelope(self, form: dict) -> dict:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        content = json.dumps(
+            {"content": urllib.parse.urlencode(form), "queryString": "e_r=true"},
+            separators=(",", ":"),
+        ).encode()
+        encryptor = Cipher(algorithms.AES(AEGIS_STATIC_KEY), modes.ECB()).encryptor()
+        first = encryptor.update(_pkcs7(content)) + encryptor.finalize()
+        prefix = secrets.token_bytes(16)
+        mixed = bytes(value ^ prefix[i & 15] for i, value in enumerate(first))
+        rotation = (prefix[0] & 15) % len(mixed)
+        encryptor = Cipher(algorithms.AES(self.outer), modes.ECB()).encryptor()
+        c = encryptor.update(_pkcs7(prefix + mixed[rotation:] + mixed[:rotation])) + encryptor.finalize()
+        private = X25519PrivateKey.generate()
+        pub = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        shared = private.exchange(X25519PublicKey.from_public_bytes(self.peer))
+        prk = hmac.new(bytes(32), shared, hashlib.sha256).digest()
+        key = hmac.new(prk, pub + b"\x01", hashlib.sha256).digest()[:16]
+        nonce = secrets.token_bytes(12)
+        sealed = AESGCM(key).encrypt(
+            nonce, base64.b64encode(self.outer) + b"|android|" + self.sk.encode(), None
+        )
+        encryptor = Cipher(algorithms.AES(AEGIS_STATIC_KEY), modes.ECB()).encryptor()
+        r = encryptor.update(_pkcs7((self.version + "|" + self.sid).encode())) + encryptor.finalize()
+        return {
+            "C": base64.urlsafe_b64encode(c).rstrip(b"=").decode(),
+            "S": base64.b64encode(pub + nonce + sealed).decode(),
+            "R": base64.b64encode(r).decode(),
+        }
+
+    def call(self, path: str, form: dict) -> dict:
+        if not self.ready:
+            self._bootstrap()
+        return self._transport("/xeapi" + path, self._envelope(form), encrypted=True)
+
+
+def _save_nightly(records: list[dict]) -> None:
+    """把晚间补跑结果写到主仓库 state/indie_night.json，供第二天中午的推送引用。"""
+    if not records:
+        return
+    try:
+        os.makedirs(os.path.dirname(NIGHTLY_STATE), exist_ok=True)
+        with open(NIGHTLY_STATE, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"date": time.strftime("%Y-%m-%d"), "accounts": records},
+                handle,
+                ensure_ascii=False,
+            )
+    except OSError as exc:
+        print("  [!] 保存晚间补跑结果失败：%s" % type(exc).__name__, flush=True)
+
+
 def run(logger=print, dry_run: bool = False, indie_only: bool = False) -> Result:
     result = Result("netease")
     base = env("NETEASE_API_BASE")
@@ -780,6 +1532,7 @@ def run(logger=print, dry_run: bool = False, indie_only: bool = False) -> Result
         raise ConfigError("未配置 NETEASE_API_BASE 或 NETEASE_ACCOUNTS")
 
     result.ran = True
+    nightly_records: list[dict] = []
     for index, (cookie, playlist_id) in enumerate(accounts, 1):
         if "MUSIC_U=" not in cookie:
             logger("  [账号%d] Cookie 缺少 MUSIC_U，跳过" % index)
@@ -801,4 +1554,8 @@ def run(logger=print, dry_run: bool = False, indie_only: bool = False) -> Result
             result.detail("账号%d：%s" % (index, note))
         if not account.notes:
             result.detail("账号%d：任务完成" % index)
+        if indie_only and account.nightly_record:
+            nightly_records.append(account.nightly_record)
+    if indie_only:
+        _save_nightly(nightly_records)
     return result

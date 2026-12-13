@@ -8,5 +8,8 @@ state/*.json
 state/*.bak
 state/*.tmp
 
+# 小众听歌晚间补跑统计（不含凭据），随主仓库提交，供第二天推送引用
+!state/indie_night.json
+
 # WorkBuddy 短信登录后生成的真实凭据
 tools/workbuddy-token/wb_login_result.json

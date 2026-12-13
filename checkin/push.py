@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timedelta, timezone
 
 import requests
 
-from .common import TIMEOUT, Result, env
+from .common import ROOT, TIMEOUT, Result, env
 
 SERVERCHAN_URL = "https://sctapi.ftqq.com/%s.send"
 BEIJING = timezone(timedelta(hours=8))
@@ -22,6 +24,41 @@ PLATFORM_NAMES = {
     "bilibili": "B站",
     "netease": "网易云音乐",
 }
+
+
+def nightly_note(now: datetime | None = None) -> str:
+    """读取昨晚的小众听歌补跑记录；只有补跑发生在昨天时才返回摘要。"""
+    now = now or datetime.now(BEIJING)
+    path = os.path.join(ROOT, "state", "indie_night.json")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    if str(data.get("date") or "") != yesterday:
+        return ""
+    parts = []
+    for row in data.get("accounts") or []:
+        if not isinstance(row, dict):
+            continue
+        index = row.get("index")
+        done = int(row.get("done") or 0)
+        target = int(row.get("target") or 0)
+        amount = int(row.get("amount") or 0)
+        if row.get("error"):
+            parts.append("账号%s %s" % (index, row["error"]))
+        elif done:
+            parts.append("账号%s 完成 %d/%d 次（+%d 云贝）" % (index, done, target, amount))
+        elif row.get("hit_limit"):
+            parts.append("账号%s 今日已达上限" % index)
+        else:
+            parts.append("账号%s 未完成" % index)
+    if not parts:
+        return ""
+    return "昨日小众听歌晚间补跑：" + "；".join(parts)
 
 
 def enabled() -> bool:
@@ -66,6 +103,10 @@ def build_summary(results: list[Result], now: datetime | None = None) -> tuple[s
         elif result.details:
             for detail in result.details:
                 lines.append("- %s" % detail)
+            if result.platform == "netease":
+                note = nightly_note(now)
+                if note:
+                    lines.append("- %s" % note)
             if result.failed and not result.warnings:
                 lines.append("- 有 %d 项失败，详见运行日志" % result.failed)
         elif result.failed:

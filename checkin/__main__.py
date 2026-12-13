@@ -118,6 +118,12 @@ def main(argv: list[str] | None = None) -> int:
         if result.ran and result.ok == 0 and result.failed > 0:
             exit_code = 1
 
+    # 昨晚的晚间补跑结果作为汇总里的独立一项展示
+    if any(result.platform == "netease" and result.ran for result in results):
+        note = push.nightly_note()
+        if note:
+            print("  %s" % note, flush=True)
+
     # 只读查询（--query）不推送每日汇总；显式 --push 时除外；晚上补跑用 --no-push 静默
     if not args.dry_run and not args.no_push and (not args.query or args.push):
         push.push_daily(results, force=args.push)

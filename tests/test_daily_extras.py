@@ -4,10 +4,13 @@
 
 import io
 import json
+import os
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from checkin import bilibili, netease
+from checkin import bilibili, netease, push
 
 
 class BilibiliShareTest(unittest.TestCase):
@@ -492,6 +495,206 @@ class NeteaseIndieTest(unittest.TestCase):
             account.indie_listen()
 
         self.assertIn("小众听歌：今日已达上限（推荐 1 首）", account.notes)
+
+
+class NightlyStateTest(unittest.TestCase):
+    """晚间补跑结果落盘，第二天中午的推送以独立一项展示。"""
+
+    BEIJING = timezone(timedelta(hours=8))
+
+    def test_save_and_read_yesterday_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state", "indie_night.json")
+            with mock.patch.object(netease, "NIGHTLY_STATE", path):
+                netease._save_nightly([
+                    {"index": 1, "recommended": 4, "done": 4, "target": 4,
+                     "amount": 600, "hit_limit": False},
+                ])
+            with mock.patch.object(push, "ROOT", tmp):
+                note = push.nightly_note(datetime(2026, 12, 14, 12, 0, tzinfo=self.BEIJING))
+                self.assertIn("昨日小众听歌晚间补跑", note)
+                self.assertIn("账号1 完成 4/4 次（+600 云贝）", note)
+                # 当天和过期记录都不展示
+                self.assertEqual(
+                    push.nightly_note(datetime(2026, 12, 13, 12, 0, tzinfo=self.BEIJING)), "")
+                self.assertEqual(
+                    push.nightly_note(datetime(2026, 12, 15, 12, 0, tzinfo=self.BEIJING)), "")
+
+    def test_build_summary_includes_nightly_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state", "indie_night.json")
+            with mock.patch.object(netease, "NIGHTLY_STATE", path):
+                netease._save_nightly([
+                    {"index": 1, "recommended": 2, "done": 2, "target": 2, "amount": 300},
+                ])
+            result = push.Result(
+                "netease", ran=True, ok=1,
+                details=["账号1：小众听歌：推荐 2 首，完成 2/2 次（+300 云贝）"],
+            )
+            with mock.patch.object(push, "ROOT", tmp):
+                _, body = push.build_summary(
+                    [result], now=datetime(2026, 12, 14, 12, 0, tzinfo=self.BEIJING))
+            self.assertIn("昨日小众听歌晚间补跑：账号1 完成 2/2 次（+300 云贝）", body)
+
+
+class YunbeiExtraTest(unittest.TestCase):
+    """A 组云贝任务：预约、连签抽奖、红心、关注、领奖与收益核对。"""
+
+    def _account(self):
+        account = netease.NeteaseAccount.__new__(netease.NeteaseAccount)
+        account.index = 1
+        account.notes = []
+        account.failed = 0
+        account.cookie = "MUSIC_U=u; __csrf=c"
+        account.uid = 277222717
+        return account
+
+    def test_reserve_books_when_no_booking(self):
+        account = self._account()
+        calls = []
+        state = {"type": "NO_PREV_NO_BOOK", "reqId": "r1", "currentAmount": 68}
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            calls.append((method, path, form))
+            if path.endswith("/reserve/info"):
+                return {"code": 200, "data": dict(state)}
+            if path.endswith("/reserve/booked"):
+                state.update({"type": "NO_PREV_BOOKED", "currentAmount": 88})
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        with mock.patch.object(netease.time, "sleep"):
+            account.reserve()
+        self.assertIn(("POST", "/new/yunbei/activity/reserve/booked", {"reqId": "r1"}), calls)
+        self.assertIn("预约领云贝：已预约（明日 +88）", account.notes)
+
+    def test_reserve_claims_previous_reward(self):
+        account = self._account()
+        state = {"type": "PREV_BOOKED_UNCLAIMED", "reqId": "r1", "currentAmount": 68}
+        calls = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            calls.append((method, path, form))
+            if path.endswith("/reserve/info"):
+                return {"code": 200, "data": dict(state)}
+            if path.endswith("/reserve/reward/receive"):
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        snapshots = [{"1": 10}, {"1": 10, "2": 68}]
+        account._receipt_snapshot = lambda: snapshots.pop(0) if snapshots else {"1": 10, "2": 68}
+        with mock.patch.object(netease.time, "sleep"):
+            account.reserve()
+        self.assertIn("预约奖励：+68 云贝", account.notes)
+
+    def test_sign_lottery_claims_available_tier(self):
+        account = self._account()
+        calls = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            if path.endswith("/sign/config"):
+                return {"code": 200, "data": {"lotteryConfig": [
+                    {"signDay": 3, "baseLotteryId": 1001, "baseLotteryStatus": 0},
+                ]}}
+            if path.endswith("/sign/lottery/get"):
+                calls.append(form)
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        snapshots = [{"a": 1}, {"a": 1, "b": 100}]
+        account._receipt_snapshot = lambda: snapshots.pop(0) if snapshots else {"a": 1, "b": 100}
+        with mock.patch.object(netease.time, "sleep"):
+            account.sign_lottery()
+        self.assertEqual(calls, [{"userLotteryId": "1001"}])
+        self.assertIn("连签抽奖：+100 云贝（第 3 天档）", account.notes)
+
+    def test_claim_skips_share_and_indie_tasks(self):
+        account = self._account()
+        rows = [
+            {"taskId": 1, "taskName": "分享歌曲", "completed": True, "status": 100,
+             "period": 1, "userTaskId": 11},
+            {"taskId": 2, "taskName": "浏览会员中心", "completed": True, "status": 100,
+             "period": 1, "userTaskId": 22},
+            {"taskId": 3, "taskName": "红心歌曲", "completed": False, "status": 10,
+             "period": 1, "userTaskId": 33},
+        ]
+        claimed = []
+        account._task_rows = lambda: rows
+        account._reward = lambda name, action: claimed.append(name) or 10
+        account._claim()
+        self.assertEqual(claimed, ["浏览会员中心领奖"])
+
+    def test_like_song_rolls_back_after_reward(self):
+        account = self._account()
+        actions = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            if path.endswith("/song/like/get"):
+                return {"code": 200, "ids": [1, 2]}
+            if path.endswith("/distribution/recommend/song"):
+                return {"code": 200, "data": [{"songId": 3}]}
+            if path.endswith("/song/detail"):
+                return {"code": 200, "songs": [{"id": 3}]}
+            if path.endswith("/song/like"):
+                actions.append((form.get("trackId"), form.get("like")))
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        account._task_by_name = lambda keyword: (
+            {"taskId": 4, "taskName": "红心歌曲", "completed": False, "status": 10}
+            if keyword == "红心" else None
+        )
+        account._wait_task = lambda task_id: True
+        account._claim = lambda task_id=None, summarize=True: 10
+        with mock.patch.object(netease.time, "sleep"):
+            account.like_song()
+        self.assertIn((3, "true"), actions)
+        self.assertIn((3, "false"), actions)
+        self.assertIn("红心歌曲：完成（+10 云贝）", account.notes)
+
+    def test_follow_artist_rolls_back_after_reward(self):
+        account = self._account()
+        actions = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            if path.endswith("/artist/sublist"):
+                return {"code": 200, "data": [{"id": 190241}], "hasMore": False}
+            if path.endswith("/artist/sub"):
+                actions.append(("sub", form.get("artistId")))
+                return {"code": 200}
+            if path.endswith("/artist/unsub"):
+                actions.append(("unsub", form.get("artistIds")))
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        account._task_by_name = lambda keyword: (
+            {"taskId": 5, "taskName": "关注歌手", "completed": False, "status": 10}
+            if keyword == "关注" else None
+        )
+        account._wait_task = lambda task_id: True
+        account._claim = lambda task_id=None, summarize=True: 10
+        with mock.patch.object(netease.time, "sleep"):
+            account.follow_artist()
+        self.assertIn(("sub", 96242), actions)
+        self.assertIn(("unsub", "[96242]"), actions)
+        self.assertIn("关注歌手：完成（+10 云贝）", account.notes)
+
+    def test_member_center_contract_guard(self):
+        account = self._account()
+        account._task_by_name = lambda keyword: {
+            "taskId": 6,
+            "taskName": "浏览会员中心",
+            "completed": False,
+            "actionType": 1,
+            "link": "https://music.163.com/g/vip-portal",
+        }
+        account.member_center()
+        self.assertIn("浏览会员中心：任务契约变化，已跳过", account.notes)
 
 
 class EapiEncryptTest(unittest.TestCase):

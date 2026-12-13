@@ -54,6 +54,8 @@ jobs:
       NETEASE_INDIE_LISTEN: ${{ vars.NETEASE_INDIE_LISTEN || '0' }}
       NETEASE_INDIE_LISTEN_TIMES: ${{ vars.NETEASE_INDIE_LISTEN_TIMES || '5' }}
       NETEASE_INDIE_LISTEN_INTERVAL: ${{ vars.NETEASE_INDIE_LISTEN_INTERVAL || '180' }}
+      # 云贝增强任务（预约/连签抽奖/红心/关注/浏览会员中心/统一领奖/流水核对），默认开启。
+      NETEASE_YUNBEI_EXTRA: ${{ vars.NETEASE_YUNBEI_EXTRA || '1' }}
       NETEASE_FREE_LISTEN_MINUTES: ${{ vars.NETEASE_FREE_LISTEN_MINUTES || '1440' }}
       NETEASE_VIP_REWARD: ${{ vars.NETEASE_VIP_REWARD || '1' }}
       BILIBILI_SHARE: ${{ vars.BILIBILI_SHARE || '1' }}
@@ -180,3 +182,23 @@ jobs:
             git commit -m "chore: update checkin state [skip ci]"
             git push --quiet
           fi
+
+      - name: Persist nightly indie summary
+        # 晚间补跑只记录数量（推荐几首、完成几次、云贝数），不含凭据，直接提交主仓库；
+        # 第二天中午的运行读取它，在推送里展示为「昨日小众听歌晚间补跑」。
+        if: always()
+        run: |
+          if [ ! -s state/indie_night.json ]; then
+            echo "没有晚间补跑记录"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f state/indie_night.json
+          if git diff --cached --quiet; then
+            echo "补跑记录未变化"
+            exit 0
+          fi
+          git pull --rebase --quiet || true
+          git commit -m "chore: update nightly indie listen summary [skip ci]"
+          git push --quiet
