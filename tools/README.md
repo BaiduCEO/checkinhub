@@ -5,9 +5,9 @@
 | 工具 | 用途 | 能拿到 |
 | --- | --- | --- |
 | [`extension/`](extension/) | 浏览器扩展，登录后自动记下 Cookie | B站、网易云、贴吧 |
-| [`workbuddy-token/`](workbuddy-token/) | 本机脚本，读取 WorkBuddy 客户端登录信息 | `手机号:AT:RT` |
+| [`workbuddy-token/`](workbuddy-token/) | 手机号 + 短信验证码登录 WorkBuddy | `手机号:AT:RT` |
 
-这些工具都只在本机工作：扩展不发起网络请求，脚本只读本机文件，都不会上传任何东西。
+这些工具都只在本机工作：扩展不发起网络请求，登录脚本只把手机号和验证码发给 WorkBuddy 官方登录接口。
 
 ---
 
@@ -111,52 +111,40 @@ xxxx
 
 ## 三、WorkBuddy Token 脚本
 
-WorkBuddy 的凭据不是 Cookie，而是客户端里的 `手机号:AT:RT`。这个脚本只读本机的登录文件，不联网、不改配置。
+WorkBuddy 的凭据是 `手机号:AT:RT`。登录脚本用手机号和短信验证码直接向 WorkBuddy 官方插件接口换取 Token，不读取桌面客户端文件，也不需要客户端登录。
 
 ### 前置条件
 
-- 本机安装过 WorkBuddy 桌面端，并至少登录过一次。
-- 有 Python 3（Windows 也可以直接用 PowerShell 版本，系统自带）。
-- 新版客户端（5.6+）会把字段存成 `$wbEncrypted` 信封，脚本会自动解密：调用本机
-  WorkBuddy 客户端自己的运行时取密钥，不需要额外安装加密库，也不需要客户端正在运行。
-- 新版客户端（5.x）安装目录根部的 `WorkBuddy.exe` 只是启动器，真正的 Electron 主程序在
-  `versions/<版本>/WorkBuddy-app.exe`。脚本会自动定位它；候选无效时会依次尝试其他安装位置和版本。
+- 有 Python 3 和 `requests`（`pip install requests`）。
+- 手机能收到 WorkBuddy 的登录验证码。
 
 ### 用法
 
 ```bash
-# 跨平台，输出一行：手机号:AT:RT
-python tools/workbuddy-token/get_workbuddy_token.py
+# 交互式：输入手机号 → 收到验证码 → 输出 手机号:AT:RT
+python tools/workbuddy-token/workbuddy_login.py
 
-# JSON 格式（手机号、AT、RT 分开）
-python tools/workbuddy-token/get_workbuddy_token.py --json
+# 直接指定手机号
+python tools/workbuddy-token/workbuddy_login.py 13800000000
 
-# Windows PowerShell（不需要 Python）
-powershell -ExecutionPolicy Bypass -File tools/workbuddy-token/Get-WorkBuddyToken.ps1
-
-# 自动查找失败时，可手动指定真正的客户端主程序
-# （新版在安装目录的 versions\<版本>\WorkBuddy-app.exe）
-python tools/workbuddy-token/get_workbuddy_token.py --exe "E:\Program Files\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe"
+# 登录后用 refresh token 再试刷新一次，确认能长期续期
+python tools/workbuddy-token/workbuddy_login.py --verify
 ```
 
-把输出的整行 `手机号:AT:RT` 填进 `WORKBUDDY_REFRESH_TOKEN`。
+把输出的整行 `手机号:AT:RT` 填进 `WORKBUDDY_REFRESH_TOKEN`。多账号就每个账号跑一次，输出多行，每行一个。
 
-### 登录文件位置
+### 为什么不用客户端提取
 
-| 系统 | 路径 |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
-| macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
-| Linux | `~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
+桌面客户端切换账号或退出登录时，会主动向服务端注销上一个账号的 Token，导致旧账号的签到直接 401。短信登录走独立通道，多个账号的 Token 可以同时有效，也不会因为切号互相影响。
 
 ### 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
-| 找不到登录文件 | 先打开 WorkBuddy 桌面端登录一次 |
-| 提示「找不到 WorkBuddy 客户端」 | 装在非默认路径：用 `--exe`（Python）或环境变量 `WORKBUDDY_EXE` 指定可执行文件 |
-| 提示 `KEY_MISMATCH` / `UNSUPPORTED_SUITE` | 认证文件与本机客户端不匹配：确认用的是同一份安装；客户端升级后需更新脚本 |
-| 输出为空 | 确认只登录了一个账号，重新登录一次再运行 |
+| 收不到验证码 | 确认号码格式正确；发送频繁时等一会儿再试 |
+| 验证码失效 | 验证码约 5 分钟有效，重新运行脚本发送新的 |
+| `RT 不是 eyJ 开头的三段式 JWT` | 登录接口返回异常，重新登录一次；仍失败就提 issue 并附上脱敏信息 |
+| 多账号只想要其中一个 | 每个账号单独运行一次，把需要的那一行填进 `WORKBUDDY_REFRESH_TOKEN` |
 
 ---
 

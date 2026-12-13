@@ -7,3 +7,6 @@ __pycache__/
 state/*.json
 state/*.bak
 state/*.tmp
+
+# WorkBuddy 短信登录后生成的真实凭据
+tools/workbuddy-token/wb_login_result.json

@@ -11,6 +11,7 @@ import time
 import uuid
 from urllib.parse import parse_qs, urlparse
 
+from . import mini
 from .client import (
     BASE,
     LIB_DOC_URL,
@@ -915,6 +916,7 @@ def t_unknown_tasks(api: Api, log) -> None:
         "template_5", "automation_1", "workstation_expert",
     }
     known.update(EXPERT_EXPERIENCE_TASKS)
+    known.update(mini.TASKS)
     for task in api.tasks():
         code = task.get("task_code", "")
         status = task.get("accept_status", "")
@@ -1004,6 +1006,7 @@ def run_account(index: int, token: str, query_only: bool = False) -> dict:
     t_canvas_automation(api, log)
     t_expert_5(api, log)
     t_expert_experience_tasks(api, log)
+    mini.run(api, log)
     t_template_5(api, log)
     t_glm52(api, log)
     t_black_cat(api, log)

@@ -24,7 +24,7 @@ SOFTWARE.
 
 部分任务流程参考/改写自以下上游项目，仅保留每日签到相关逻辑：
 
-- WorkBuddy 每日任务：gdemoni/workbuddy-Auto
+- WorkBuddy 每日任务与 Token 登录：L0NE-6/WorkBuddy-Daily
 - 贴吧签到：LuoSue/TiebaSignIn-1
 - B站粉丝牌：yu-echo/bilibili-medal-optimized
 - 网易云签到：NeteaseCloudMusicApiEnhanced/NCMAutoDaily（AGPL-3.0-only）

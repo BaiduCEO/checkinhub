@@ -25,9 +25,9 @@
 >
 > 1. 准备环境：检查本机是否安装并登录了 `gh`（GitHub CLI）。没有就帮我安装，再用 `gh auth login` 登录（需要 repo 和 workflow 权限）。
 > 2. 准备仓库：把这个仓库 Fork 或克隆到我自己的账号下；如果我已经有同名仓库，直接用它，不要重复创建。如果打算开启小众听歌任务，主仓库保持 **Public**（Actions 免费），另建一个 **Private** 状态仓库；否则优先用私有仓库。
-> 3. 获取凭据：阅读仓库里的 README.md 和 tools/README.md，**帮我安装好浏览器扩展和 WorkBuddy Token 脚本**；安装完成后，告诉我具体怎么用：
+> 3. 获取凭据：阅读仓库里的 README.md 和 tools/README.md，**帮我安装好浏览器扩展，并运行 WorkBuddy 登录脚本**；完成后告诉我具体怎么用：
 >    - 浏览器扩展：把它加载到我的 Edge / Chrome，告诉我点哪里登录、登录后怎么复制对应站点的凭据；
->    - WorkBuddy 脚本：帮我准备好运行环境，或直接运行 `tools/workbuddy-token/get_workbuddy_token.py`（Windows 也可以用 `Get-WorkBuddyToken.ps1`），并告诉我需要先在哪个客户端登录；
+>    - WorkBuddy 脚本：运行 `tools/workbuddy-token/workbuddy_login.py`，按提示输入手机号和收到的短信验证码，把输出的 `手机号:AT:RT` 交给我；
 >    - 最终需要四类凭据：WorkBuddy 的 `手机号:AT:RT`、贴吧 BDUSS、B站 SESSDATA 和 bili_jct、网易云 MUSIC_U 和 __csrf；
 >    - 我把结果贴给你，你只负责校验格式并写入 Secrets。
 > 4. 上传 Secrets：用 `gh secret set` 直接写入我的仓库，名称严格使用 `WORKBUDDY_REFRESH_TOKEN`、`TIEBA_BDUSS`、`BILIBILI_ACCOUNTS`、`NETEASE_ACCOUNTS`；同时建议配置**免费的** Server酱（我会提供 SendKey），写入 `SERVERCHAN_SENDKEY`，用于接收 Cookie/Token 失效提醒。我暂时不用的平台不要填，留空会自动跳过。
@@ -47,7 +47,7 @@
 
 | 平台 | 自动完成 |
 | --- | --- |
-| **WorkBuddy** | 每日签到（积分 + 连签）；接受全部云端任务；团队 3 人、Buddy 应用、主题、资料库、画布自动化、专家任务 5 个、专家体验、模板 5 个、GLM5.2、黑猫；徽章、抽奖、盲盒、Buddy 信息与旅行（出发 / 领礼）；积分兑换、补偿礼包、首个 Buddy、补签；统一领取所有已完成任务的奖励；Token 自动续期（间隔 10 天或剩余不足 7 天时） |
+| **WorkBuddy** | 每日签到（积分 + 连签）；接受全部云端任务；团队 3 人、Buddy 应用、主题、资料库、画布自动化、专家任务 5 个、专家体验、模板 5 个、GLM5.2、黑猫；小程序任务（对话、专家、定时任务、灵感）；徽章、抽奖、盲盒、Buddy 信息与旅行（出发 / 领礼）；积分兑换、补偿礼包、首个 Buddy、补签；统一领取所有已完成任务的奖励；Token 自动续期（间隔 10 天或剩余不足 7 天时） |
 | **百度贴吧** | 用 BDUSS 换 tbs，拉取全部关注贴吧，逐吧签到；失败的 15 秒后刷新 tbs 再重试一轮 |
 | **B站** | 大会员签到、领经验包、领取未领权益、漫画大会员礼包；粉丝牌点亮（只点亮正在直播房间的未点亮勋章）；银瓜子兑换硬币；主站观看心跳上报；分享第一个推荐视频（默认开启，-403 风控则跳过）；首页推荐视频投币（默认最多 5 枚，6 级后停止，按每日 50 经验封顶） |
 | **网易云音乐** | 黑胶乐签；会员任务奖励一键领取；云贝签到；听歌打卡（歌单前 30 首逐首上报，需配歌单 ID）；免费听（先拉广告、停留 6 秒再领，按 `gainFlag` 判定真实结果）；云贝任务（听歌时长兑云贝等，默认领取全部已完成任务）；小众听歌（默认关闭，每账号 5–10 次 × 150 云贝） |
@@ -70,7 +70,7 @@
 
 | Secret | 格式 | 怎么拿 |
 | --- | --- | --- |
-| `WORKBUDDY_REFRESH_TOKEN` | 一行 `手机号:AT:RT` | 运行 `tools/workbuddy-token/` 里的脚本 |
+| `WORKBUDDY_REFRESH_TOKEN` | 一行 `手机号:AT:RT` | 运行 `tools/workbuddy-token/workbuddy_login.py` |
 | `TIEBA_BDUSS` | 一行一个 BDUSS | 扩展复制，或手动取 |
 | `BILIBILI_ACCOUNTS` | 一行 `SESSDATA=...; bili_jct=...` | 扩展复制，或手动拼 |
 | `NETEASE_ACCOUNTS` | 一行 Cookie（含 `MUSIC_U`、`__csrf`；可选 `\|歌单ID` 用于听歌打卡） | 扩展复制，或手动拼接 |
@@ -131,11 +131,11 @@
 ### WorkBuddy Token
 
 ```bash
-python tools/workbuddy-token/get_workbuddy_token.py
-# 输出：手机号:AT:RT
+python tools/workbuddy-token/workbuddy_login.py
+# 输入手机号 → 收到短信验证码 → 输出：手机号:AT:RT
 ```
 
-前提是本机登录过 WorkBuddy 桌面端。Windows 也可以直接用 `tools/workbuddy-token/Get-WorkBuddyToken.ps1`，不需要 Python。新版客户端的 `$wbEncrypted` 加密字段会自动解密（借用客户端自己的运行时），不需要额外依赖。
+用手机号和短信验证码直接登录，不需要桌面客户端参与，也不会因为客户端切换账号而让其他账号的 Token 失效。每个账号跑一次，多账号就输出多行。加 `--verify` 会在登录后用 refresh token 试刷新一次，确认能长期续期。
 
 ## 可选配置
 
@@ -351,7 +351,7 @@ checkin/                    签到主程序（Python）
 .github/workflows/daily.yml 唯一的定时工作流
 tools/                      获取凭据的工具
   extension/                浏览器扩展：登录后自动记录 Cookie
-  workbuddy-token/          WorkBuddy Token 提取脚本（Python / PowerShell）
+  workbuddy-token/          WorkBuddy Token 登录脚本（手机号 + 短信验证码）
   README.md                 扩展与脚本的完整教程
 state/                      本地运行或私有仓库工作流生成的状态（Token；公开仓库不提交）
 tests/                      单元测试
@@ -366,6 +366,11 @@ tests/                      单元测试
 - 建议使用私有仓库；如果公开，至少确保 Secrets 里没有可被读取的内容（Secrets 本身不会暴露）。
 
 ## 更新日志
+
+### 2026-12-13
+
+- WorkBuddy：修复切换账号导致旧账号 Token 失效的问题。
+- WorkBuddy：新增小程序通道任务，覆盖对话、专家、定时任务和灵感。
 
 ### 2026-12-10
 
