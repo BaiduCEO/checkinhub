@@ -15,7 +15,7 @@ from checkin import bilibili, tieba  # noqa: E402
 from checkin.common import Result, split_accounts  # noqa: E402
 from checkin.push import BEIJING, build_summary  # noqa: E402
 from checkin.workbuddy.auth import parse_env_tokens  # noqa: E402
-from checkin.workbuddy.tasks import _as_int  # noqa: E402
+from checkin.workbuddy.tasks import _as_int, _credit_delta  # noqa: E402
 
 
 class TiebaSignatureTest(unittest.TestCase):
@@ -108,6 +108,15 @@ class CreditFormatTest(unittest.TestCase):
         self.assertEqual(_as_int("?"), "未知")
         self.assertEqual(_as_int(None), "未知")
         self.assertEqual(_as_int(True), "未知")
+
+    def test_credit_delta(self):
+        self.assertEqual(_credit_delta("100", "860"), 760)
+        self.assertEqual(_credit_delta("100", "50"), -50)
+        self.assertEqual(_credit_delta("860", "860"), 0)
+        # 任一值未知时不做猜测
+        self.assertIsNone(_credit_delta("未知", "860"))
+        self.assertIsNone(_credit_delta("860", None))
+        self.assertIsNone(_credit_delta("?", "?"))
 
 
 class WbiTest(unittest.TestCase):

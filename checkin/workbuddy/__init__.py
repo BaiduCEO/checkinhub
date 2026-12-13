@@ -51,6 +51,15 @@ def run(logger=print, dry_run: bool = False, query_only: bool = False) -> Result
         sign_credit = summary.get("sign_credit")
         if sign_credit not in (None, "?"):
             result.detail("账号%d：今日签到 +%s 积分" % (index, sign_credit))
+        gain = summary.get("credit_gain")
+        if gain is not None:
+            activity = summary.get("activity_credit")
+            if activity is not None:
+                result.detail(
+                    "账号%d：今日活动积分 %+d（积分净增 %+d）" % (index, activity, gain)
+                )
+            else:
+                result.detail("账号%d：今日积分净增 %+d" % (index, gain))
         logger(
             "  [账号%d] 任务 %s/%s，等级 %s"
             % (index, summary.get("done", 0), summary.get("total", 0), summary.get("level", "?"))

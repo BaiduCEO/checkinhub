@@ -36,6 +36,14 @@ def _as_int(value) -> str:
         return "未知"
 
 
+def _credit_delta(before, after) -> int | None:
+    """两次积分合计的净变化；任一值未知时返回 None。"""
+    try:
+        return int(after) - int(before)
+    except (TypeError, ValueError):
+        return None
+
+
 def query_credits(api: Api) -> dict:
     """查询积分。优先用 CreditGroups（带官方分类名），兼容只有 Packages 的旧响应。"""
     payload = api.post_json("/billing/meter/get-user-resource-summary", json={}, timeout=20)
@@ -1040,4 +1048,27 @@ def run_account(index: int, token: str, query_only: bool = False) -> dict:
         "完成%s/%s 等级%s 剩余: %s"
         % (done, len(all_tasks), profile.get("level", "?"), ", ".join(rest) if rest else "无")
     )
+    # 运行结束后再查一次积分，把签到之外的活动收益也汇总出来（兑换会减少积分，按净增显示）
+    after_credits = query_credits(api)
+    if after_credits["total"] not in (None, "?", "未知"):
+        summary["credits"] = after_credits["total"]
+    if after_credits["groups"]:
+        summary["credit_groups"] = after_credits["groups"]
+    gain = _credit_delta(credit_info["total"], after_credits["total"])
+    if gain is not None:
+        summary["credit_gain"] = gain
+        try:
+            sign_value = int(summary.get("sign_credit"))
+        except (TypeError, ValueError):
+            sign_value = None
+        if sign_value is not None:
+            summary["activity_credit"] = gain - sign_value
+        log(
+            "  积分: 本次净增 %+d（签到 %s，活动 %s）"
+            % (
+                gain,
+                "+%d" % sign_value if sign_value is not None else "未知",
+                "%+d" % (gain - sign_value) if sign_value is not None else "未知",
+            )
+        )
     return summary
