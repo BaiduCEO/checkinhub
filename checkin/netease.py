@@ -660,6 +660,9 @@ class NeteaseAccount:
 
         每首：模拟播放 31 秒 → 申请云贝分配 → 冷却 → eapi 上报。实测 35 秒
         间隔只计 3/9，180 秒间隔才正常计数，因此默认 5 次、间隔 180 秒。
+
+        服务端每次下发的推荐歌单长度不固定（常见 4-10 首），第一次拉到几首
+        就做几首；单日上限 10 首。想补足可以晚上再跑一次，歌单会重新轮换。
         """
         if not INDIE_LISTEN_ENABLED or INDIE_LISTEN_TIMES <= 0:
             return
@@ -675,9 +678,16 @@ class NeteaseAccount:
             print("  [账号%d] 小众听歌：获取推荐失败，跳过" % self.index, flush=True)
             self.notes.append("小众听歌：获取推荐失败")
             return
+        # 服务端每次下发的推荐歌单长度不固定（常见 4-10 首），当天做满即止；
+        # 第一次拉到几首就做几首，所以实际完成数会少于每日上限 10 首。
+        recommended = len(songs)
+        target = min(recommended, INDIE_LISTEN_TIMES)
+        print("  [账号%d] 小众听歌：本次推荐 %d 首（每日上限 %d 首）" % (
+            self.index, recommended, INDIE_LISTEN_TIMES), flush=True)
         done = 0
+        hit_limit = False
         for song in songs:
-            if done >= INDIE_LISTEN_TIMES:
+            if done >= target:
                 break
             song_id = song.get("songId")
             if not song_id:
@@ -698,8 +708,8 @@ class NeteaseAccount:
                 json={"yunbeiAmount": INDIE_LISTEN_AMOUNT},
             )
             if isinstance(create, dict) and create.get("code") == 400:
+                hit_limit = True
                 print("  [账号%d] 小众听歌：今日已达上限" % self.index, flush=True)
-                self.notes.append("小众听歌：今日已达上限")
                 break
             if not create:
                 print("  [账号%d] 小众听歌：申请凭证失败，停止" % self.index, flush=True)
@@ -708,11 +718,18 @@ class NeteaseAccount:
             if not self._eapi_listen(song_id, album_id):
                 continue
             done += 1
-            print("  [账号%d] 小众听歌：完成 %d/%d" % (self.index, done, INDIE_LISTEN_TIMES), flush=True)
+            print("  [账号%d] 小众听歌：完成 %d/%d（推荐 %d 首）" % (
+                self.index, done, target, recommended), flush=True)
         if done:
-            self.notes.append("小众听歌：完成 %d 次（+%d 云贝）" % (done, done * INDIE_LISTEN_AMOUNT))
+            note = "小众听歌：推荐 %d 首，完成 %d/%d 次（+%d 云贝）" % (
+                recommended, done, target, done * INDIE_LISTEN_AMOUNT)
+            if hit_limit:
+                note += "，已达每日上限"
+            self.notes.append(note)
+        elif hit_limit:
+            self.notes.append("小众听歌：今日已达上限（推荐 %d 首）" % recommended)
         else:
-            self.notes.append("小众听歌：本次未完成")
+            self.notes.append("小众听歌：推荐 %d 首，本次未完成" % recommended)
 
     def run(self) -> bool:
         """执行全部任务；返回 False 表示 Cookie 已失效。"""
@@ -725,6 +742,14 @@ class NeteaseAccount:
         self.scrobble()
         self.yunbei_tasks()
         self.free_listen()
+        self.indie_listen()
+        return True
+
+    def run_indie_only(self) -> bool:
+        """只补跑小众听歌（晚上补跑用）；返回 False 表示 Cookie 已失效。"""
+        payload = self.account_info()
+        if not isinstance(payload, dict) or not (payload.get("account") or payload.get("profile")):
+            return False
         self.indie_listen()
         return True
 
@@ -746,7 +771,7 @@ def summarize(payload) -> str:
     return "code=%s %s" % (code, str(message)[:40])
 
 
-def run(logger=print, dry_run: bool = False) -> Result:
+def run(logger=print, dry_run: bool = False, indie_only: bool = False) -> Result:
     result = Result("netease")
     base = env("NETEASE_API_BASE")
     accounts = split_accounts(env("NETEASE_ACCOUNTS"), 2)
@@ -764,7 +789,7 @@ def run(logger=print, dry_run: bool = False) -> Result:
         account = NeteaseAccount(base, cookie, playlist_id, index)
         authed = True
         try:
-            authed = account.run()
+            authed = account.run_indie_only() if indie_only else account.run()
         except Exception as exc:
             account.failed += 1
             logger("  [账号%d] 异常：%s" % (index, type(exc).__name__))

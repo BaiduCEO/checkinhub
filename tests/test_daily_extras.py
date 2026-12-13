@@ -449,7 +449,30 @@ class NeteaseIndieTest(unittest.TestCase):
             account.indie_listen()
 
         self.assertEqual(len(listened), 2)
-        self.assertIn("小众听歌：完成 2 次（+300 云贝）", account.notes)
+        self.assertIn("小众听歌：推荐 3 首，完成 2/2 次（+300 云贝）", account.notes)
+
+    def test_completes_all_when_list_shorter_than_target(self):
+        """服务端下发的歌单不足每日次数时，做完整份歌单即止，并在备注里写明推荐数。"""
+        account = self._account()
+        listened = []
+
+        def fake_call(method, path, **kwargs):
+            if path.endswith("/recommend/song"):
+                return {"data": [{"songId": 11}, {"songId": 12}]}
+            if path.endswith("/song/detail"):
+                return {"songs": [{"al": {"id": 7}}]}
+            return True
+
+        account.call = fake_call
+        account._eapi_listen = lambda sid, aid: listened.append(sid) or True
+        with mock.patch.object(netease, "INDIE_LISTEN_ENABLED", True), \
+             mock.patch.object(netease, "INDIE_LISTEN_TIMES", 10), \
+             mock.patch.object(netease, "INDIE_LISTEN_INTERVAL", 0), \
+             mock.patch.object(netease.time, "sleep"):
+            account.indie_listen()
+
+        self.assertEqual(len(listened), 2)
+        self.assertIn("小众听歌：推荐 2 首，完成 2/2 次（+300 云贝）", account.notes)
 
     def test_stops_on_daily_limit(self):
         account = self._account()
@@ -468,7 +491,7 @@ class NeteaseIndieTest(unittest.TestCase):
              mock.patch.object(netease.time, "sleep"):
             account.indie_listen()
 
-        self.assertIn("小众听歌：今日已达上限", account.notes)
+        self.assertIn("小众听歌：今日已达上限（推荐 1 首）", account.notes)
 
 
 class EapiEncryptTest(unittest.TestCase):

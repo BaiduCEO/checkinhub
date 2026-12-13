@@ -36,7 +36,7 @@ def show_status() -> None:
         print("  %-10s %s" % (platform, "已配置" if configured(platform) else "未配置（将跳过）"), flush=True)
 
 
-def run_platform(platform: str, dry_run: bool, query_only: bool) -> Result:
+def run_platform(platform: str, dry_run: bool, query_only: bool, indie_only: bool = False) -> Result:
     if platform == "workbuddy":
         return workbuddy_run(dry_run=dry_run, query_only=query_only)
     if platform == "tieba":
@@ -44,7 +44,7 @@ def run_platform(platform: str, dry_run: bool, query_only: bool) -> Result:
     if platform == "bilibili":
         return bilibili.run(dry_run=dry_run)
     if platform == "netease":
-        return netease.run(dry_run=dry_run)
+        return netease.run(dry_run=dry_run, indie_only=indie_only)
     raise ValueError("未知平台: %s" % platform)
 
 
@@ -61,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只读任务，不发送写请求")
     parser.add_argument("--query", action="store_true", help="WorkBuddy 只查询，不做任务")
     parser.add_argument("--refresh", action="store_true", help="只刷新 WorkBuddy Token")
+    parser.add_argument("--indie-only", action="store_true", help="网易云只跑小众听歌补跑，不跑其他任务")
+    parser.add_argument("--no-push", action="store_true", help="本次不发送 Server酱推送")
     parser.add_argument("--push", action="store_true", help="强制发送 Server酱每日汇总")
     args = parser.parse_args(argv)
 
@@ -95,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(Result(platform, skipped=True))
             continue
         try:
-            results.append(run_platform(platform, args.dry_run, args.query))
+            results.append(run_platform(platform, args.dry_run, args.query, args.indie_only))
         except ConfigError as exc:
             print("未配置，跳过（%s）" % exc, flush=True)
             results.append(Result(platform, skipped=True))
@@ -116,8 +118,8 @@ def main(argv: list[str] | None = None) -> int:
         if result.ran and result.ok == 0 and result.failed > 0:
             exit_code = 1
 
-    # 只读查询（--query）不推送每日汇总；显式 --push 时除外
-    if not args.dry_run and (not args.query or args.push):
+    # 只读查询（--query）不推送每日汇总；显式 --push 时除外；晚上补跑用 --no-push 静默
+    if not args.dry_run and not args.no_push and (not args.query or args.push):
         push.push_daily(results, force=args.push)
     return exit_code
 
