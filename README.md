@@ -1,6 +1,10 @@
 # CheckinHub
 
-[![Daily Check-in](https://github.com/hzw190/checkinhub/actions/workflows/daily.yml/badge.svg)](https://github.com/hzw190/checkinhub/actions/workflows/daily.yml)
+![Python](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
+![Platforms](https://img.shields.io/badge/platforms-WorkBuddy%20%7C%20Tieba%20%7C%20Bilibili%20%7C%20NetEase-1f6feb)
+[![Last commit](https://img.shields.io/github/last-commit/hzw190/checkinhub)](https://github.com/hzw190/checkinhub/commits/main)
+[![Stars](https://img.shields.io/github/stars/hzw190/checkinhub)](https://github.com/hzw190/checkinhub/stargazers)
 
 每天自动签到：**WorkBuddy、百度贴吧、B站、网易云音乐**。
 
