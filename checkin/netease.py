@@ -701,6 +701,49 @@ class NeteaseAccount:
             print("  [账号%d] %s -> 成功" % (self.index, label or path), flush=True)
         return payload
 
+    def _task_eapi(self, path: str, form: dict, quiet: bool = False, label: str = "") -> dict:
+        """普通 eapi 请求（AES-ECB 表单），用于只有 eapi 通道的任务接口。"""
+        if self.task_blocked:
+            return {}
+        wait = TASK_WRITE_GAP - (time.monotonic() - self._task_last)
+        if wait > 0:
+            time.sleep(wait)
+        self._task_last = time.monotonic()
+        data = _legacy_form("/api" + path, form)
+        try:
+            response = self.session.post(
+                TASK_HOST + "/eapi" + path,
+                data=data,
+                headers={
+                    "Cookie": self._task_cookie(),
+                    "User-Agent": TASK_UA,
+                    "Referer": "https://music.163.com/",
+                    "X-MUSIC-LOC-SITE": TASK_SITE,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                timeout=30,
+            )
+            payload = _decode_protocol_response(response.content)
+        except Exception as exc:  # noqa: BLE001 - 按软失败处理
+            if not quiet:
+                print("  [账号%d] %s 请求失败：%s" % (
+                    self.index, label or path, type(exc).__name__), flush=True)
+            return {}
+        code = payload.get("code")
+        if code in (429, 405, 2012):
+            self.task_blocked = True
+            print("  [账号%d] %s -> 限流 code=%s，本轮停止云贝任务" % (
+                self.index, label or path, code), flush=True)
+            return payload
+        if not quiet:
+            if code in (200, 0):
+                print("  [账号%d] %s -> 成功" % (self.index, label or path), flush=True)
+            else:
+                print("  [账号%d] %s -> code=%s %s" % (
+                    self.index, label or path, code,
+                    str(payload.get("message") or "")[:60]), flush=True)
+        return payload
+
     def _task_data(self, path: str, params: dict | None = None, quiet: bool = True) -> dict:
         payload = self._task_request("GET", path, params=params, quiet=quiet)
         data = payload.get("data") if isinstance(payload, dict) else None
@@ -846,8 +889,11 @@ class NeteaseAccount:
             if amount:
                 count += 1
         self._save_claims(claims)
-        if summarize and count:
-            self.notes.append("云贝任务领奖：领取 %d 项 +%d 云贝" % (count, total))
+        if summarize:
+            if count:
+                self.notes.append("云贝任务领奖：领取 %d 项 +%d 云贝" % (count, total))
+            else:
+                self.notes.append("云贝任务领奖：暂无已完成")
         return total
 
     def _wait_task(self, task_id: int | str, attempts: int = 4) -> bool:
@@ -934,7 +980,14 @@ class NeteaseAccount:
         """开宝箱：detail/info 拿到 reqUid 且倒计时结束后领取。"""
         data = self._task_data("/new/yunbei/treasure/chest/detail/info")
         req_uid = data.get("reqUid")
-        if not req_uid or data.get("limit") or not data.get("countdownEnded"):
+        if not req_uid:
+            self.notes.append("开宝箱：今日无宝箱")
+            return
+        if data.get("limit"):
+            self.notes.append("开宝箱：今日已领过")
+            return
+        if not data.get("countdownEnded"):
+            self.notes.append("开宝箱：未到领取时间")
             return
         amount = self._reward(
             "开宝箱",
@@ -945,10 +998,13 @@ class NeteaseAccount:
         )
         if amount:
             self.notes.append("开宝箱：+%d 云贝" % amount)
+        else:
+            self.notes.append("开宝箱：本次未到账")
 
     def sign_lottery(self) -> None:
         """云贝连签档奖励：遍历有 id 的档位逐个尝试，已领会返回 data=false，按流水确认新到账。"""
         data = self._task_data("/pointmall/user/sign/config")
+        claimed = 0
         for row in data.get("lotteryConfig") or []:
             if not isinstance(row, dict):
                 continue
@@ -963,7 +1019,10 @@ class NeteaseAccount:
                 skip_if=lambda body: isinstance(body, dict) and body.get("data") is False,
             )
             if amount:
+                claimed += 1
                 self.notes.append("连签抽奖：+%d 云贝（第 %s 天档）" % (amount, row.get("signDay")))
+        if not claimed:
+            self.notes.append("连签抽奖：今日无可领")
 
     def _liked_ids(self) -> set[int]:
         payload = self._task_request("GET", "/song/like/get", quiet=True)
@@ -976,12 +1035,14 @@ class NeteaseAccount:
         """红心歌曲任务：快照原红心列表 → 红心一首候选 → 领奖 → 取消红心。"""
         row = self._task_by_name("红心")
         if not row:
+            self.notes.append("红心歌曲：今日无任务")
             return
         if row.get("completed") is True:
-            if self._claim(row.get("taskId"), summarize=False):
-                self.notes.append("红心歌曲：已领奖")
+            amount = self._claim(row.get("taskId"), summarize=False)
+            self.notes.append("红心歌曲：已领奖%s" % ("（+%d 云贝）" % amount if amount else ""))
             return
         if row.get("status") not in (0, 10):
+            self.notes.append("红心歌曲：任务不可做（status=%s）" % row.get("status"))
             return
         original = self._liked_ids()
         candidates: list[int] = []
@@ -1041,12 +1102,14 @@ class NeteaseAccount:
         """关注歌手任务：快照原关注列表 → 关注一位未关注歌手 → 领奖 → 取消关注。"""
         row = self._task_by_name("关注")
         if not row:
+            self.notes.append("关注歌手：今日无任务")
             return
         if row.get("completed") is True:
-            if self._claim(row.get("taskId"), summarize=False):
-                self.notes.append("关注歌手：已领奖")
+            amount = self._claim(row.get("taskId"), summarize=False)
+            self.notes.append("关注歌手：已领奖%s" % ("（+%d 云贝）" % amount if amount else ""))
             return
         if row.get("status") not in (0, 10):
+            self.notes.append("关注歌手：任务不可做（status=%s）" % row.get("status"))
             return
         original = self._artist_ids()
         artist_id = next((aid for aid in FOLLOW_ARTIST_FALLBACK if aid not in original), None)
@@ -1087,7 +1150,10 @@ class NeteaseAccount:
         return _check_token(tid)
 
     def member_center(self) -> None:
-        """浏览会员中心：停留 20 秒 → checkToken → xeapi 标记完成 → 领奖。"""
+        """浏览会员中心：打开页面停留 15 秒 → eapi 标记完成 → 领奖。
+
+        这类「浏览行为」任务有服务端风控，常返回 -1 风险行为；失败只记录原因。
+        """
         row = self._task_by_name("浏览会员中心")
         if not row:
             return
@@ -1117,28 +1183,35 @@ class NeteaseAccount:
         except Exception:  # noqa: BLE001 - 页面打不开就不上报
             self.notes.append("浏览会员中心：页面访问失败，未上报")
             return
-        print("  [账号%d] 浏览会员中心：停留 20s..." % self.index, flush=True)
-        time.sleep(20)
+        print("  [账号%d] 浏览会员中心：停留 15s..." % self.index, flush=True)
+        time.sleep(15)
         try:
             token = self._fresh_token()
-            session = _AegisSession(self)
-            session.headers.update({
-                "X-antiCheatToken": token,
-                "cm_no_encrypt_native_tag_20220105": "false",
-            })
-            session.call("/yunbei/click/task", {
+        except Exception:  # noqa: BLE001 - 拿不到 checkToken 也尝试一次
+            token = ""
+        result = self._task_eapi(
+            "/yunbei/click/task",
+            {
                 "taskId": row.get("taskId"),
                 "type": "feizhu",
                 "subAction": row.get("subAction") or "",
                 "checkToken": token,
-            })
-            if not self._wait_task(row.get("taskId")):
-                self.notes.append("浏览会员中心：任务进度未确认")
-                return
-            amount = self._claim(row.get("taskId"), summarize=False)
-            self.notes.append("浏览会员中心：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
-        except Exception as exc:  # noqa: BLE001 - 握手/风控失败只记录，不中断其他任务
-            self.notes.append("浏览会员中心：协议执行失败（%s）" % type(exc).__name__)
+            },
+            quiet=True,
+            label="会员中心上报",
+        )
+        if not isinstance(result, dict) or result.get("code") != 200:
+            message = str((result or {}).get("message") or "") if isinstance(result, dict) else ""
+            if "风险" in message:
+                self.notes.append("浏览会员中心：风控拒绝，已跳过")
+            else:
+                self.notes.append("浏览会员中心：上报失败（%s）" % (message or "无响应"))
+            return
+        if not self._wait_task(row.get("taskId")):
+            self.notes.append("浏览会员中心：任务进度未确认")
+            return
+        amount = self._claim(row.get("taskId"), summarize=False)
+        self.notes.append("浏览会员中心：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
 
     def receipt_summary(self) -> None:
         """汇总当天云贝流水（分页核对），作为一条收益备注。"""
@@ -1374,9 +1447,11 @@ class NeteaseAccount:
             self.follow_artist()
             self.member_center()
             self._claim()
-            self.receipt_summary()
         self.free_listen()
         self.indie_listen()
+        if YUNBEI_TASK_EXTRA:
+            # 流水核对放在最后，能覆盖小众听歌等后置任务的收益
+            self.receipt_summary()
         return True
 
     def run_indie_only(self) -> bool:

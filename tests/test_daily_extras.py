@@ -37,7 +37,7 @@ class BilibiliShareTest(unittest.TestCase):
 
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][2].get("retry"), 0)
-        self.assertIn("分享视频：风控拒绝，已跳过（+0 经验）", account.notes)
+        self.assertIn("分享视频：风控拒绝，已跳过", account.notes)
 
     def test_disabled_does_not_call_api(self):
         account = self._account()
@@ -516,7 +516,7 @@ class NightlyStateTest(unittest.TestCase):
             with mock.patch.object(push, "ROOT", tmp):
                 note = push.nightly_note(datetime(2026, 12, 14, 12, 0, tzinfo=self.BEIJING))
                 self.assertIn("昨日小众听歌晚间补跑", note)
-                self.assertIn("账号1 完成 4/4 次（+600 云贝）", note)
+                self.assertIn("账号1：昨日小众听歌晚间补跑：完成 4 次（+600 云贝）", note)
                 # 当天和过期记录都不展示
                 self.assertEqual(
                     push.nightly_note(datetime(2026, 12, 13, 12, 0, tzinfo=self.BEIJING)), "")
@@ -538,7 +538,7 @@ class NightlyStateTest(unittest.TestCase):
             with mock.patch.object(push, "ROOT", tmp):
                 _, body = push.build_summary(
                     [result], now=datetime(2026, 12, 14, 12, 0, tzinfo=self.BEIJING))
-            self.assertIn("昨日小众听歌晚间补跑：账号1 完成 2/2 次（+300 云贝）", body)
+            self.assertIn("账号1：昨日小众听歌晚间补跑：完成 2 次（+300 云贝）", body)
 
 
 class YunbeiExtraTest(unittest.TestCase):

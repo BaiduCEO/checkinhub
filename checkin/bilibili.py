@@ -318,11 +318,11 @@ class BiliAccount:
             print("  [账号%d] 分享成功：%s（+5 经验）" % (self.index, title or aid), flush=True)
             self.notes.append("分享视频：成功（+5 经验）")
         elif code == -403:
-            print("  [账号%d] 分享被风控拒绝（-403），跳过当日分享（+0 经验）" % self.index, flush=True)
-            self.notes.append("分享视频：风控拒绝，已跳过（+0 经验）")
+            print("  [账号%d] 分享被风控拒绝（-403），跳过当日分享" % self.index, flush=True)
+            self.notes.append("分享视频：风控拒绝，已跳过")
         else:
-            print("  [账号%d] 分享失败：%s（+0 经验）" % (self.index, describe(data)), flush=True)
-            self.notes.append("分享视频：%s（+0 经验）" % describe(data))
+            print("  [账号%d] 分享失败：%s" % (self.index, describe(data)), flush=True)
+            self.notes.append("分享视频：%s" % describe(data))
 
     def coin_videos(self) -> None:
         """首页推荐视频投币，每天最多 COIN_MAX 枚；账号 6 级后停止。"""

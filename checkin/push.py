@@ -46,19 +46,17 @@ def nightly_note(now: datetime | None = None) -> str:
             continue
         index = row.get("index")
         done = int(row.get("done") or 0)
-        target = int(row.get("target") or 0)
         amount = int(row.get("amount") or 0)
+        prefix = "账号%s：昨日小众听歌晚间补跑：" % index
         if row.get("error"):
-            parts.append("账号%s %s" % (index, row["error"]))
+            parts.append(prefix + str(row["error"]))
         elif done:
-            parts.append("账号%s 完成 %d/%d 次（+%d 云贝）" % (index, done, target, amount))
+            parts.append(prefix + "完成 %d 次（+%d 云贝）" % (done, amount))
         elif row.get("hit_limit"):
-            parts.append("账号%s 今日已达上限" % index)
+            parts.append(prefix + "今日已达上限")
         else:
-            parts.append("账号%s 未完成" % index)
-    if not parts:
-        return ""
-    return "昨日小众听歌晚间补跑：" + "；".join(parts)
+            parts.append(prefix + "未完成")
+    return "；".join(parts)
 
 
 def enabled() -> bool:
