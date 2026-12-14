@@ -41,8 +41,9 @@ jobs:
       PLATFORM: ${{ github.event.inputs.platform || 'all' }}
       # 北京时间 20:20 的那次 schedule 只补跑网易云小众听歌，不推送。
       NIGHTLY: ${{ github.event.schedule == '20 12 * * *' && '1' || '0' }}
-      WORKBUDDY_REFRESH_TOKEN: ${{ secrets.WORKBUDDY_REFRESH_TOKEN }}
-      TIEBA_BDUSS: ${{ secrets.TIEBA_BDUSS }}
+      # 本分支只签 B站 + 网易云：不注入 WorkBuddy / 贴吧 的 Secret（留空自动跳过）
+      # WORKBUDDY_REFRESH_TOKEN: ${{ secrets.WORKBUDDY_REFRESH_TOKEN }}
+      # TIEBA_BDUSS: ${{ secrets.TIEBA_BDUSS }}
       BILIBILI_ACCOUNTS: ${{ secrets.BILIBILI_ACCOUNTS }}
       NETEASE_ACCOUNTS: ${{ secrets.NETEASE_ACCOUNTS }}
       NETEASE_API_BASE: ${{ secrets.NETEASE_API_BASE }}
@@ -62,6 +63,8 @@ jobs:
       STATE_REPO: ${{ secrets.STATE_REPO }}
       STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
       SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+      # Qmsg酱推送到 QQ（本项目新增；与 Server酱可同时配置，也可只填其一）
+      QMSG_KEY: ${{ secrets.QMSG_KEY }}
       # 每天这一次运行就推送汇总（手动触发也推送）
       CHECKIN_PUSH: "true"
     steps:
