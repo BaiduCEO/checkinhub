@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Server酱每日汇总推送。
+"""每日汇总推送：支持 Qmsg酱(QQ) 与 Server酱(微信)，可同时配置。
 
 只发送统计结果和需要处理的问题，不包含任何 Cookie、Token 或账号密码。
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -16,6 +17,7 @@ import requests
 from .common import ROOT, TIMEOUT, Result, env
 
 SERVERCHAN_URL = "https://sctapi.ftqq.com/%s.send"
+QMSG_URL = "https://qmsg.zendee.cn/v3/jsend/%s"
 BEIJING = timezone(timedelta(hours=8))
 
 PLATFORM_NAMES = {
@@ -60,8 +62,8 @@ def nightly_note(now: datetime | None = None) -> str:
 
 
 def enabled() -> bool:
-    """配置了 SendKey，并且本次运行被标记为需要推送时才发送。"""
-    if not env("SERVERCHAN_SENDKEY"):
+    """配置了任一推送渠道，并且本次运行被标记为需要推送时才发送。"""
+    if not (env("QMSG_KEY") or env("SERVERCHAN_SENDKEY")):
         return False
     return env("CHECKIN_PUSH").lower() in ("1", "true", "yes", "on")
 
@@ -120,7 +122,58 @@ def build_summary(results: list[Result], now: datetime | None = None) -> tuple[s
     return title, "\n".join(lines)
 
 
-def send(title: str, body: str) -> bool:
+def _strip_for_qmsg(text: str) -> str:
+    """Qmsg 会拒绝含 URL / IPv4 / 连续长数字的消息，这里做体检清洗。
+
+    - 去掉 Markdown 标记（#、-、---）
+    - 去掉 URL 与 IPv4
+    - 把 5 位及以上的连续数字串改成中间加空格，规避「连续数字」检测
+      （主要针对手机号/QQ号/订单号这类；年份、积分、时间等短数字保留，可读性更好）。
+    """
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "", text)
+    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s*-{3,}\s*$", "", text)
+    text = re.sub(r"(?m)^\s*-\s*", "· ", text)
+    text = re.sub(r"\d{5,}", lambda m: " ".join(m.group(0)), text)
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    out: list[str] = []
+    for ln in lines:
+        if ln.strip() == "" and out and out[-1].strip() == "":
+            continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def send_qmsg(title: str, body: str) -> bool:
+    """通过 Qmsg酱 推送到 QQ 单聊。成功标志 success === true。"""
+    key = env("QMSG_KEY")
+    if not key:
+        return False
+    content = "%s\n%s" % (title, _strip_for_qmsg(body))
+    try:
+        response = requests.post(
+            QMSG_URL % key,
+            json={"msg": content},
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        print("Qmsg 推送失败：%s" % exc, flush=True)
+        return False
+    if payload.get("success") is True:
+        print("已推送 Qmsg(QQ)：%s" % title, flush=True)
+        return True
+    print(
+        "Qmsg 推送失败：%s" % (payload.get("message") or payload),
+        flush=True,
+    )
+    return False
+
+
+def send_serverchan(title: str, body: str) -> bool:
+    """通过 Server酱 推送到微信。成功标志 code === 0。"""
     key = env("SERVERCHAN_SENDKEY")
     if not key:
         return False
@@ -145,14 +198,24 @@ def send(title: str, body: str) -> bool:
     return False
 
 
+def send(title: str, body: str) -> bool:
+    """向所有已配置的渠道推送；只要有一个成功即视为成功。"""
+    ok = False
+    if env("QMSG_KEY"):
+        ok = send_qmsg(title, body) or ok
+    if env("SERVERCHAN_SENDKEY"):
+        ok = send_serverchan(title, body) or ok
+    return ok
+
+
 def push_daily(results: list[Result], force: bool = False) -> bool:
     """推送每日汇总；没有任何平台实际运行时直接跳过。"""
     if not any(result.ran for result in results):
         return False
     if not force and not enabled():
         return False
-    if not env("SERVERCHAN_SENDKEY"):
-        print("未配置 SERVERCHAN_SENDKEY，跳过推送", flush=True)
+    if not (env("QMSG_KEY") or env("SERVERCHAN_SENDKEY")):
+        print("未配置 QMSG_KEY 或 SERVERCHAN_SENDKEY，跳过推送", flush=True)
         return False
     title, body = build_summary(results)
     return send(title, body)
