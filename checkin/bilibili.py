@@ -289,10 +289,10 @@ class BiliAccount:
             self.notes.append("观看视频：%s（+0 经验）" % describe(beat))
 
     def share_video(self) -> None:
-        """分享首页第一个推荐视频。
+        """分享首页推荐视频。
 
-        与 BiliBiliToolPro 的策略一致：只请求一次；遇到 -403（账号级风控）记一条
-        提示并跳过当日分享，不重试、不抛错。其他错误按普通失败记录。
+        实测 -403 多为临时风控：先像正常浏览一样打开首页拿到 buvid/b_nut，
+        再分享；失败时换下一个推荐视频重试一次。71000 表示今天已分享过。
         """
         if not SHARE_ENABLED:
             return
@@ -301,28 +301,41 @@ class BiliAccount:
             print("  [账号%d] 无推荐视频，跳过分享" % self.index, flush=True)
             self.notes.append("分享：暂无推荐视频（+0 经验）")
             return
-        item = items[0]
-        aid = item.get("id")
-        title = str(item.get("title") or "").strip()
-        if not aid or self.dry_run:
+        if self.dry_run:
             return
-        data = self.api(
-            "POST",
-            SHARE,
-            data={"aid": aid, "csrf": self.jct},
-            referer="https://www.bilibili.com/video/av%s" % aid,
-            retry=0,
-        )
-        code = data.get("code")
-        if code == 0:
-            print("  [账号%d] 分享成功：%s（+5 经验）" % (self.index, title or aid), flush=True)
-            self.notes.append("分享视频：成功（+5 经验）")
-        elif code == -403:
-            print("  [账号%d] 分享被风控拒绝（-403），跳过当日分享" % self.index, flush=True)
-            self.notes.append("分享视频：风控拒绝，已跳过")
-        else:
+        try:
+            self.api("GET", "https://www.bilibili.com/", referer="https://www.bilibili.com/")
+        except Exception:  # noqa: BLE001 - 首页打不开也继续尝试分享
+            pass
+        for item in items[:2]:
+            aid = item.get("id")
+            title = str(item.get("title") or "").strip()
+            if not aid:
+                continue
+            data = self.api(
+                "POST",
+                SHARE,
+                data={"aid": aid, "csrf": self.jct},
+                referer="https://www.bilibili.com/video/av%s" % aid,
+                retry=0,
+            )
+            code = data.get("code")
+            if code == 0:
+                print("  [账号%d] 分享成功：%s（+5 经验）" % (self.index, title or aid), flush=True)
+                self.notes.append("分享视频：成功（+5 经验）")
+                return
+            if code == 71000:
+                print("  [账号%d] 分享：今日已分享过" % self.index, flush=True)
+                self.notes.append("分享视频：今日已分享过")
+                return
+            if code == -403:
+                print("  [账号%d] 分享被风控拒绝（-403），换视频重试" % self.index, flush=True)
+                continue
             print("  [账号%d] 分享失败：%s" % (self.index, describe(data)), flush=True)
             self.notes.append("分享视频：%s" % describe(data))
+            return
+        print("  [账号%d] 分享仍被风控拒绝，跳过当日分享" % self.index, flush=True)
+        self.notes.append("分享视频：风控拒绝，已跳过")
 
     def coin_videos(self) -> None:
         """首页推荐视频投币，每天最多 COIN_MAX 枚；账号 6 级后停止。"""

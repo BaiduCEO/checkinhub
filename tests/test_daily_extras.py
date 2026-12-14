@@ -23,8 +23,12 @@ class BilibiliShareTest(unittest.TestCase):
         account.recommendations = lambda: [{"id": 123, "title": "测试视频"}]
         return account
 
-    def test_forbidden_is_skipped_once(self):
+    def test_forbidden_retries_next_video(self):
         account = self._account()
+        account.recommendations = lambda: [
+            {"id": 123, "title": "测试视频"},
+            {"id": 456, "title": "测试视频2"},
+        ]
         calls = []
 
         def fake_api(method, url, **kwargs):
@@ -35,9 +39,18 @@ class BilibiliShareTest(unittest.TestCase):
         with mock.patch.object(bilibili, "SHARE_ENABLED", True):
             account.share_video()
 
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][2].get("retry"), 0)
+        share_calls = [call for call in calls if call[1] == bilibili.SHARE]
+        # 首页 1 次 + 两个视频各分享 1 次，均不重试
+        self.assertEqual(len(share_calls), 2)
+        self.assertTrue(all(call[2].get("retry") == 0 for call in share_calls))
         self.assertIn("分享视频：风控拒绝，已跳过", account.notes)
+
+    def test_duplicate_share_is_noted(self):
+        account = self._account()
+        account.api = lambda *a, **k: {"code": 71000, "message": "重复分享"}
+        with mock.patch.object(bilibili, "SHARE_ENABLED", True):
+            account.share_video()
+        self.assertIn("分享视频：今日已分享过", account.notes)
 
     def test_disabled_does_not_call_api(self):
         account = self._account()
