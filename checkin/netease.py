@@ -303,7 +303,6 @@ class NeteaseAccount:
             print("  [账号%d] 云贝任务：%d 个任务，暂无已完成可领取" % (
                 self.index, len(tasks)), flush=True)
             self._log_yunbei_stages(tasks)
-            self.notes.append("云贝任务：暂无已完成可领取")
             return
         matched = [t for t in done if YUNBEI_TASK_KEYWORD in str(t.get("taskName") or "")]
         if not matched:
@@ -587,7 +586,6 @@ class NeteaseAccount:
         state = self._free_listen_state()
         if state.get("rightsUpperLimit"):
             print("  [账号%d] 免费听：今日已达上限，跳过" % self.index, flush=True)
-            self.notes.append("免费听：今日已达上限")
             return
         gained = 0
         gained_ms = 0
@@ -622,7 +620,7 @@ class NeteaseAccount:
                 note += "（剩余 %d 分钟）" % round(remaining / 60000)
             self.notes.append(note)
         else:
-            self.notes.append("免费听：未领到（%s）" % (reason or "无可用广告"))
+            print("  [账号%d] 免费听：未领到（%s）" % (self.index, reason or "无可用广告"), flush=True)
         if failed:
             self.failed += 1
             self.notes.append("免费听：%d 次被服务端拒绝" % failed)

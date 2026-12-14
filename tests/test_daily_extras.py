@@ -278,7 +278,7 @@ class NeteaseFreeListenTest(unittest.TestCase):
         account.free_listen()
 
         self.assertEqual(calls, ["/ad/listening/rights"])
-        self.assertIn("免费听：今日已达上限", account.notes)
+        self.assertNotIn("免费听：今日已达上限", account.notes)
 
     def test_stops_when_no_ad(self):
         account = self._account()
@@ -294,7 +294,7 @@ class NeteaseFreeListenTest(unittest.TestCase):
         account.free_listen()
 
         self.assertNotIn("/ad/listening/rights/gain", calls)
-        self.assertIn("免费听：未领到（没有可用广告）", account.notes)
+        self.assertNotIn("免费听：未领到（没有可用广告）", account.notes)
 
     def test_counts_actual_duration_and_stops_on_rejection(self):
         account = self._account()
