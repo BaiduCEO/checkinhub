@@ -420,6 +420,8 @@ class NeteaseIndieTest(unittest.TestCase):
         account.notes = []
         account.failed = 0
         account.cookie = "MUSIC_U=u; __csrf=c"
+        # 任务中心接口默认返回空数据，具体用例需要时再覆盖
+        account._task_request = lambda *a, **k: {"code": 200}
         return account
 
     def test_disabled_does_nothing(self):
@@ -505,7 +507,8 @@ class NightlyStateTest(unittest.TestCase):
     def test_save_and_read_yesterday_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "state", "indie_night.json")
-            with mock.patch.object(netease, "NIGHTLY_STATE", path):
+            with mock.patch.object(netease, "NIGHTLY_STATE", path), \
+                 mock.patch.object(netease.time, "strftime", return_value="2026-12-13"):
                 netease._save_nightly([
                     {"index": 1, "recommended": 4, "done": 4, "target": 4,
                      "amount": 600, "hit_limit": False},
@@ -523,7 +526,8 @@ class NightlyStateTest(unittest.TestCase):
     def test_build_summary_includes_nightly_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "state", "indie_night.json")
-            with mock.patch.object(netease, "NIGHTLY_STATE", path):
+            with mock.patch.object(netease, "NIGHTLY_STATE", path), \
+                 mock.patch.object(netease.time, "strftime", return_value="2026-12-13"):
                 netease._save_nightly([
                     {"index": 1, "recommended": 2, "done": 2, "target": 2, "amount": 300},
                 ])
@@ -683,6 +687,69 @@ class YunbeiExtraTest(unittest.TestCase):
         self.assertIn(("sub", 96242), actions)
         self.assertIn(("unsub", "[96242]"), actions)
         self.assertIn("关注歌手：完成（+10 云贝）", account.notes)
+
+    def test_claim_skips_already_claimed_today(self):
+        account = self._account()
+        rows = [
+            {"taskId": 2, "taskName": "浏览会员中心", "completed": True, "status": 100,
+             "period": 1, "userTaskId": 22},
+        ]
+        claimed = []
+        account._task_rows = lambda: rows
+        account._load_claims = lambda: {"22"}
+        account._save_claims = lambda claims: None
+        account._reward = lambda name, action, skip_if=None: claimed.append(name) or 10
+        account._claim()
+        self.assertEqual(claimed, [])
+
+    def test_chest_claims_when_ready(self):
+        account = self._account()
+        calls = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            if path.endswith("/chest/detail/info"):
+                return {"code": 200, "data": {
+                    "reqUid": "u1", "limit": False, "countdownEnded": True,
+                }}
+            if path.endswith("/chest/receive"):
+                calls.append(form)
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        snapshots = [{"a": 1}, {"a": 1, "b": 100}]
+        account._receipt_snapshot = lambda: snapshots.pop(0) if snapshots else {"a": 1, "b": 100}
+        with mock.patch.object(netease.time, "sleep"):
+            account.chest()
+        self.assertEqual(calls, [{"reqUid": "u1"}])
+        self.assertIn("开宝箱：+100 云贝", account.notes)
+
+    def test_reserve_rewards_claims_list(self):
+        account = self._account()
+        calls = []
+
+        def fake(method, path, form=None, params=None, **kwargs):
+            if path.endswith("/reserve/reward/list"):
+                return {"code": 200, "data": [{"reqId": "r1", "checkToken": "t1"}]}
+            if path.endswith("/reserve/reward/receive"):
+                calls.append(form)
+                return {"code": 200}
+            return {"code": 200}
+
+        account._task_request = fake
+        snapshots = [{"a": 1}, {"a": 1, "b": 68}]
+        account._receipt_snapshot = lambda: snapshots.pop(0) if snapshots else {"a": 1, "b": 68}
+        with mock.patch.object(netease.time, "sleep"):
+            account.reserve_rewards()
+        self.assertEqual(calls, [{"reqId": "r1", "checkToken": "t1"}])
+        self.assertIn("预约奖励：+68 云贝", account.notes)
+
+    def test_task_request_stops_after_ratelimit(self):
+        account = self._account()
+        account.task_blocked = True
+        account.session = mock.Mock()
+        self.assertEqual(account._task_request("GET", "/any"), {})
+        account.session.request.assert_not_called()
 
     def test_member_center_contract_guard(self):
         account = self._account()

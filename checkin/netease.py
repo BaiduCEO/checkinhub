@@ -52,6 +52,9 @@ TASK_HOST = "https://interface3.music.163.com"
 TASK_UA = "NeteaseMusic/9.6.22.261106194426(9006022);Dalvik/2.1.0 (Linux; U; Android 13; M2104K10AC Build/TP1A.220624.014)"
 TASK_SITE = "300_rn-cloudshell-center@index"
 TASK_RECEIPT_LIMIT = 100
+# 读写请求分开限速：读 1.2 秒、写 3.2 秒，参考同类任务脚本的防风控做法。
+TASK_READ_GAP = 1.2
+TASK_WRITE_GAP = 3.2
 YUNBEI_TASK_EXTRA = (env("NETEASE_YUNBEI_EXTRA", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
 # 红心/关注会临时改账号数据；每次都先快照再回滚，候选歌/歌手只用未收藏的。
 LIKE_SONG_FALLBACK = (5264842, 347230, 536623304)
@@ -170,6 +173,8 @@ class NeteaseAccount:
         self.uid = 0
         self.notes: list[str] = []
         self.nightly_record: dict | None = None
+        self._task_last = 0.0
+        self.task_blocked = False
 
     def call(self, method: str, path: str, *, query_cookie: bool = False, label: str = "", soft: bool = False, quiet: bool = False, **kwargs) -> dict:
         url = self.base + path
@@ -644,7 +649,17 @@ class NeteaseAccount:
     def _task_request(self, method: str, path: str, form: dict | None = None,
                       params: dict | None = None, soft: bool = True,
                       quiet: bool = False, label: str = "") -> dict:
-        """直接调用任务中心的 /api 协议接口（Android 设备 Cookie + 站点头）。"""
+        """直接调用任务中心的 /api 协议接口（Android 设备 Cookie + 站点头）。
+
+        读写请求分开限速（读 1.2s / 写 3.2s），遇到 429/405/2012 本轮停止云贝任务。
+        """
+        if self.task_blocked:
+            return {}
+        gap = TASK_WRITE_GAP if method.upper() == "POST" else TASK_READ_GAP
+        wait = gap - (time.monotonic() - self._task_last)
+        if wait > 0:
+            time.sleep(wait)
+        self._task_last = time.monotonic()
         url = TASK_HOST + "/api" + path
         try:
             response = self.session.request(
@@ -669,6 +684,11 @@ class NeteaseAccount:
                     self.index, label or path, type(exc).__name__, path), flush=True)
             return {}
         code = payload.get("code") if isinstance(payload, dict) else None
+        if code in (429, 405, 2012):
+            self.task_blocked = True
+            print("  [账号%d] %s -> 限流 code=%s，本轮停止云贝任务" % (
+                self.index, label or path, code), flush=True)
+            return payload
         if code not in (200, 0):
             if not soft:
                 self.failed += 1
@@ -730,14 +750,19 @@ class NeteaseAccount:
                     continue
         return result
 
-    def _reward(self, name: str, action) -> int:
+    def _reward(self, name: str, action, skip_if=None) -> int:
         """执行动作并用流水前后差值确认到账金额；返回云贝数，未到账返回 0。"""
         before = self._receipt_snapshot()
         error = ""
+        body = None
+        self.last_reward_ok = False
         try:
-            action()
+            body = action()
         except Exception as exc:  # noqa: BLE001 - 网络异常交给上层汇总
             error = type(exc).__name__
+        if skip_if is not None and skip_if(body):
+            self.last_reward_ok = True
+            return 0
         amount = 0
         for delay in (1, 2, 3):
             time.sleep(delay)
@@ -746,6 +771,8 @@ class NeteaseAccount:
             amount = sum(fresh.values())
             if amount:
                 break
+        if isinstance(body, dict) and body.get("code") in (200, 0):
+            self.last_reward_ok = True
         if amount:
             print("  [账号%d] %s：到账 +%d 云贝" % (self.index, name, amount), flush=True)
         elif error:
@@ -754,8 +781,38 @@ class NeteaseAccount:
             print("  [账号%d] %s：暂未核对到新增流水" % (self.index, name), flush=True)
         return amount
 
+    def _claims_file(self) -> str:
+        return os.path.join(STATE_DIR, "yunbei_claims.json")
+
+    def _load_claims(self) -> set[str]:
+        """读取当天已领取的任务记录；日期变化自动清空。"""
+        try:
+            with open(self._claims_file(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(data, dict) or data.get("date") != time.strftime("%Y-%m-%d"):
+            return set()
+        return {str(item) for item in data.get("claims") or []}
+
+    def _save_claims(self, claims: set[str]) -> None:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(self._claims_file(), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"date": time.strftime("%Y-%m-%d"), "claims": sorted(claims)},
+                    handle,
+                    ensure_ascii=False,
+                )
+        except OSError:
+            pass
+
     def _claim(self, task_id: int | str | None = None, summarize: bool = True) -> int:
-        """领取已完成任务的奖励（status=100 且 completed=true 才提交）。"""
+        """领取已完成任务的奖励（status=100 且 completed=true 才提交）。
+
+        当天已提交过的 userTaskId 记录在 state/yunbei_claims.json，避免重复请求。
+        """
+        claims = self._load_claims()
         total = 0
         count = 0
         for row in self._task_rows():
@@ -771,6 +828,8 @@ class NeteaseAccount:
             period = row.get("period")
             if not user_task_id or period is None:
                 continue
+            if str(user_task_id) in claims:
+                continue
             form = {
                 "period": period,
                 "userTaskId": user_task_id,
@@ -781,9 +840,12 @@ class NeteaseAccount:
                 form_label + "领奖",
                 lambda form=form: self._task_request("POST", "/usertool/task/point/receive", form),
             )
+            if getattr(self, "last_reward_ok", False):
+                claims.add(str(user_task_id))
             total += amount
             if amount:
                 count += 1
+        self._save_claims(claims)
         if summarize and count:
             self.notes.append("云贝任务领奖：领取 %d 项 +%d 云贝" % (count, total))
         return total
@@ -843,24 +905,65 @@ class NeteaseAccount:
         else:
             self.notes.append("预约领云贝：提交后状态未确认（%s）" % after.get("type"))
 
+    def reserve_rewards(self) -> None:
+        """预约奖励列表：逐条领取（带 checkToken），补全 info 只返回当前一条的情况。"""
+        payload = self._task_request("GET", "/new/yunbei/activity/reserve/reward/list", quiet=True)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        rows = data.get("list") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            req_id = row.get("reqId")
+            if not req_id:
+                continue
+            token = row.get("checkToken") or ""
+            amount = self._reward(
+                "预约奖励",
+                lambda rid=req_id, tok=token: self._task_request(
+                    "POST",
+                    "/new/yunbei/activity/reserve/reward/receive",
+                    {"reqId": rid, "checkToken": tok},
+                ),
+            )
+            if amount:
+                self.notes.append("预约奖励：+%d 云贝" % amount)
+
+    def chest(self) -> None:
+        """开宝箱：detail/info 拿到 reqUid 且倒计时结束后领取。"""
+        data = self._task_data("/new/yunbei/treasure/chest/detail/info")
+        req_uid = data.get("reqUid")
+        if not req_uid or data.get("limit") or not data.get("countdownEnded"):
+            return
+        amount = self._reward(
+            "开宝箱",
+            lambda: self._task_request(
+                "POST", "/new/yunbei/treasure/chest/receive", {"reqUid": req_uid}
+            ),
+            skip_if=lambda body: isinstance(body, dict) and body.get("code") == 2004,
+        )
+        if amount:
+            self.notes.append("开宝箱：+%d 云贝" % amount)
+
     def sign_lottery(self) -> None:
-        """云贝连签到档奖励（3/7/14 天档），只领可领取的那一档。"""
+        """云贝连签档奖励：遍历有 id 的档位逐个尝试，已领会返回 data=false，按流水确认新到账。"""
         data = self._task_data("/pointmall/user/sign/config")
         for row in data.get("lotteryConfig") or []:
             if not isinstance(row, dict):
                 continue
             lottery_id = row.get("baseLotteryId")
-            if not lottery_id or row.get("baseLotteryStatus") not in (0,):
+            if not lottery_id:
                 continue
             amount = self._reward(
                 "连签抽奖",
                 lambda lid=lottery_id: self._task_request(
                     "POST", "/pointmall/user/sign/lottery/get", {"userLotteryId": str(lid)}
                 ),
+                skip_if=lambda body: isinstance(body, dict) and body.get("data") is False,
             )
             if amount:
                 self.notes.append("连签抽奖：+%d 云贝（第 %s 天档）" % (amount, row.get("signDay")))
-            break
 
     def _liked_ids(self) -> set[int]:
         payload = self._task_request("GET", "/song/like/get", quiet=True)
@@ -1173,12 +1276,32 @@ class NeteaseAccount:
         # 服务端每次下发的推荐歌单长度不固定（常见 4-10 首），当天做满即止；
         # 第一次拉到几首就做几首，所以实际完成数会少于每日上限 10 首。
         recommended = len(songs)
-        target = min(recommended, INDIE_LISTEN_TIMES)
+        # 任务中心自己的计数（times）能反映今天已经做过几首，补跑时据此判断剩余额度。
+        status = self._task_request("GET", "/ad/power/yunbei/distribution/list", quiet=True)
+        status_data = status.get("data") if isinstance(status, dict) else None
+        done_today = status_data.get("times") if isinstance(status_data, dict) else None
+        if isinstance(done_today, int):
+            print("  [账号%d] 小众听歌：今日已做 %d/10 首" % (self.index, done_today), flush=True)
+            if done_today >= 10:
+                self.notes.append("小众听歌：今日已完成 10 首")
+                if nightly:
+                    self.nightly_record = {
+                        "index": self.index, "recommended": recommended, "done": 0,
+                        "target": 0, "amount": 0, "hit_limit": True,
+                    }
+                return
+            target = min(recommended, INDIE_LISTEN_TIMES, 10 - done_today)
+        else:
+            target = min(recommended, INDIE_LISTEN_TIMES)
         print("  [账号%d] 小众听歌：本次推荐 %d 首（每日上限 %d 首）" % (
             self.index, recommended, INDIE_LISTEN_TIMES), flush=True)
         done = 0
         hit_limit = False
+        start_day = time.strftime("%Y-%m-%d")
         for song in songs:
+            if time.strftime("%Y-%m-%d") != start_day:
+                print("  [账号%d] 小众听歌：已跨日，停止本轮" % self.index, flush=True)
+                break
             if done >= target:
                 break
             song_id = song.get("songId")
@@ -1244,7 +1367,9 @@ class NeteaseAccount:
         self.yunbei_tasks()
         if YUNBEI_TASK_EXTRA:
             self.reserve()
+            self.reserve_rewards()
             self.sign_lottery()
+            self.chest()
             self.like_song()
             self.follow_artist()
             self.member_center()
