@@ -893,7 +893,7 @@ class NeteaseAccount:
             if count:
                 self.notes.append("云贝任务领奖：领取 %d 项 +%d 云贝" % (count, total))
             else:
-                self.notes.append("云贝任务领奖：暂无已完成")
+                print("  [账号%d] 云贝任务领奖：暂无已完成" % self.index, flush=True)
         return total
 
     def _wait_task(self, task_id: int | str, attempts: int = 4) -> bool:
@@ -981,13 +981,13 @@ class NeteaseAccount:
         data = self._task_data("/new/yunbei/treasure/chest/detail/info")
         req_uid = data.get("reqUid")
         if not req_uid:
-            self.notes.append("开宝箱：今日无宝箱")
+            print("  [账号%d] 开宝箱：今日无宝箱" % self.index, flush=True)
             return
         if data.get("limit"):
-            self.notes.append("开宝箱：今日已领过")
+            print("  [账号%d] 开宝箱：今日已领过" % self.index, flush=True)
             return
         if not data.get("countdownEnded"):
-            self.notes.append("开宝箱：未到领取时间")
+            print("  [账号%d] 开宝箱：未到领取时间" % self.index, flush=True)
             return
         amount = self._reward(
             "开宝箱",
@@ -998,8 +998,6 @@ class NeteaseAccount:
         )
         if amount:
             self.notes.append("开宝箱：+%d 云贝" % amount)
-        else:
-            self.notes.append("开宝箱：本次未到账")
 
     def sign_lottery(self) -> None:
         """云贝连签档奖励：遍历有 id 的档位逐个尝试，已领会返回 data=false，按流水确认新到账。"""
@@ -1022,7 +1020,7 @@ class NeteaseAccount:
                 claimed += 1
                 self.notes.append("连签抽奖：+%d 云贝（第 %s 天档）" % (amount, row.get("signDay")))
         if not claimed:
-            self.notes.append("连签抽奖：今日无可领")
+            print("  [账号%d] 连签抽奖：今日无可领" % self.index, flush=True)
 
     def _liked_ids(self) -> set[int]:
         payload = self._task_request("GET", "/song/like/get", quiet=True)
@@ -1035,14 +1033,18 @@ class NeteaseAccount:
         """红心歌曲任务：快照原红心列表 → 红心一首候选 → 领奖 → 取消红心。"""
         row = self._task_by_name("红心")
         if not row:
-            self.notes.append("红心歌曲：今日无任务")
+            print("  [账号%d] 红心歌曲：今日无任务" % self.index, flush=True)
             return
         if row.get("completed") is True:
             amount = self._claim(row.get("taskId"), summarize=False)
-            self.notes.append("红心歌曲：已领奖%s" % ("（+%d 云贝）" % amount if amount else ""))
+            if amount:
+                self.notes.append("红心歌曲：已领奖（+%d 云贝）" % amount)
+            else:
+                print("  [账号%d] 红心歌曲：已领奖（无新增流水）" % self.index, flush=True)
             return
         if row.get("status") not in (0, 10):
-            self.notes.append("红心歌曲：任务不可做（status=%s）" % row.get("status"))
+            print("  [账号%d] 红心歌曲：任务不可做（status=%s）" % (
+                self.index, row.get("status")), flush=True)
             return
         original = self._liked_ids()
         candidates: list[int] = []
@@ -1078,7 +1080,10 @@ class NeteaseAccount:
                 self.notes.append("红心歌曲：任务进度未确认")
                 return
             amount = self._claim(row.get("taskId"), summarize=False)
-            self.notes.append("红心歌曲：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
+            if amount:
+                self.notes.append("红心歌曲：完成（+%d 云贝）" % amount)
+            else:
+                print("  [账号%d] 红心歌曲：完成（无新增流水）" % self.index, flush=True)
         finally:
             self._task_request(
                 "POST", "/song/like", {"trackId": song_id, "like": "false", "time": "3"}, quiet=True
@@ -1102,14 +1107,18 @@ class NeteaseAccount:
         """关注歌手任务：快照原关注列表 → 关注一位未关注歌手 → 领奖 → 取消关注。"""
         row = self._task_by_name("关注")
         if not row:
-            self.notes.append("关注歌手：今日无任务")
+            print("  [账号%d] 关注歌手：今日无任务" % self.index, flush=True)
             return
         if row.get("completed") is True:
             amount = self._claim(row.get("taskId"), summarize=False)
-            self.notes.append("关注歌手：已领奖%s" % ("（+%d 云贝）" % amount if amount else ""))
+            if amount:
+                self.notes.append("关注歌手：已领奖（+%d 云贝）" % amount)
+            else:
+                print("  [账号%d] 关注歌手：已领奖（无新增流水）" % self.index, flush=True)
             return
         if row.get("status") not in (0, 10):
-            self.notes.append("关注歌手：任务不可做（status=%s）" % row.get("status"))
+            print("  [账号%d] 关注歌手：任务不可做（status=%s）" % (
+                self.index, row.get("status")), flush=True)
             return
         original = self._artist_ids()
         artist_id = next((aid for aid in FOLLOW_ARTIST_FALLBACK if aid not in original), None)
@@ -1122,7 +1131,10 @@ class NeteaseAccount:
                 self.notes.append("关注歌手：任务进度未确认")
                 return
             amount = self._claim(row.get("taskId"), summarize=False)
-            self.notes.append("关注歌手：完成%s" % ("（+%d 云贝）" % amount if amount else ""))
+            if amount:
+                self.notes.append("关注歌手：完成（+%d 云贝）" % amount)
+            else:
+                print("  [账号%d] 关注歌手：完成（无新增流水）" % self.index, flush=True)
         finally:
             self._task_request(
                 "POST", "/artist/unsub", {"artistIds": json.dumps([artist_id])}, quiet=True
@@ -1150,9 +1162,9 @@ class NeteaseAccount:
         return _check_token(tid)
 
     def member_center(self) -> None:
-        """浏览会员中心：打开页面停留 15 秒 → eapi 标记完成 → 领奖。
+        """浏览会员中心（暂不启用）：服务端风控常返回「风险行为」，当前流程不调用。
 
-        这类「浏览行为」任务有服务端风控，常返回 -1 风险行为；失败只记录原因。
+        保留实现便于风控放松后恢复；需要时在 run() 里加回 self.member_center()。
         """
         row = self._task_by_name("浏览会员中心")
         if not row:
@@ -1445,7 +1457,6 @@ class NeteaseAccount:
             self.chest()
             self.like_song()
             self.follow_artist()
-            self.member_center()
             self._claim()
         self.free_listen()
         self.indie_listen()
