@@ -12,7 +12,7 @@ jobs:
           QMSG_KEY: ${{ secrets.QMSG_KEY }}
           TARGET_QQ: ${{ secrets.TARGET_QQ }}
         run: |
-          MSG="✅ QQ推送测试成功！影院排片监控会正常通知你"
+          MSG="✅ QQ推送测试成功！影院排片变动会正常通知你"
           if [ -z "$QMSG_KEY" ]; then
             echo "❌ QMSG_KEY 没配置，去 Settings 加这个 Secret"
             exit 1
